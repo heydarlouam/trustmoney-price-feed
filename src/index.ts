@@ -11,9 +11,12 @@ const SYMBOLS = [
   "US30",
 ] as const;
 
+const BIQUOTE_HUB = "wss://biquote.io/hubs/tick";
+const SIGNALR_SEPARATOR = "\x1e";
+const WATCHDOG_INTERVAL = 12 * 60 * 1000;
+
 interface Env {
   PRICE_HUB: DurableObjectNamespace<PriceHub>;
-  INGEST_TOKEN?: string;
 }
 
 interface PriceTick {
@@ -21,12 +24,27 @@ interface PriceTick {
   symbol: string;
   bid: number;
   ask: number;
+  mid?: number;
   timestamp: string;
   receivedAt: string;
+  source: string;
 }
 
 export class PriceHub extends DurableObject<Env> {
   private latestPrices: Record<string, PriceTick> = {};
+
+  private upstreamSocket: WebSocket | null = null;
+  private upstreamBuffer = "";
+  private handshakeComplete = false;
+
+  private feedStatus = "disconnected";
+  private lastTickAt: string | null = null;
+
+  private reconnectAttempt = 0;
+  private reconnectScheduled = false;
+
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private lastPersistAt = 0;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -40,12 +58,23 @@ export class PriceHub extends DurableObject<Env> {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
 
+    this.ensureFeedConnected();
+
+    if (await this.ctx.storage.getAlarm() === null) {
+      await this.ctx.storage.setAlarm(
+        Date.now() + WATCHDOG_INTERVAL,
+      );
+    }
+
     if (url.pathname === "/health") {
       return Response.json({
         status: "ok",
         service: "trustmoney-price-hub",
+        provider: "BiQuote",
+        feed: this.feedStatus,
         clients: this.ctx.getWebSockets().length,
         symbols: Object.keys(this.latestPrices).length,
+        lastTickAt: this.lastTickAt,
         timestamp: new Date().toISOString(),
       });
     }
@@ -65,6 +94,8 @@ export class PriceHub extends DurableObject<Env> {
         JSON.stringify({
           type: "connected",
           service: "trustmoney-price-hub",
+          provider: "BiQuote",
+          feed: this.feedStatus,
           prices: this.latestPrices,
           timestamp: new Date().toISOString(),
         }),
@@ -76,102 +107,293 @@ export class PriceHub extends DurableObject<Env> {
       });
     }
 
-    if (url.pathname === "/publish") {
-      if (request.method !== "POST") {
-        return new Response("Method not allowed", { status: 405 });
-      }
-
-      if (!this.env.INGEST_TOKEN) {
-        return Response.json(
-          { error: "Price ingestion is not configured" },
-          { status: 503 },
-        );
-      }
-
-      if (
-        request.headers.get("Authorization") !==
-        `Bearer ${this.env.INGEST_TOKEN}`
-      ) {
-        return Response.json({ error: "Unauthorized" }, { status: 401 });
-      }
-
-      let body: Record<string, unknown>;
-
-      try {
-        body = await request.json() as Record<string, unknown>;
-      } catch {
-        return Response.json({ error: "Invalid JSON" }, { status: 400 });
-      }
-
-      const symbol = body.symbol;
-      const bid = Number(body.bid);
-      const ask = Number(body.ask);
-
-      if (
-        typeof symbol !== "string" ||
-        !SYMBOLS.includes(symbol as (typeof SYMBOLS)[number]) ||
-        !Number.isFinite(bid) ||
-        !Number.isFinite(ask) ||
-        bid <= 0 ||
-        ask < bid
-      ) {
-        return Response.json({ error: "Invalid price data" }, { status: 400 });
-      }
-
-      const tick: PriceTick = {
-        type: "tick",
-        symbol,
-        bid,
-        ask,
-        timestamp:
-          typeof body.timestamp === "string"
-            ? body.timestamp
-            : new Date().toISOString(),
-        receivedAt: new Date().toISOString(),
-      };
-
-      this.latestPrices[symbol] = tick;
-
-if (await this.ctx.storage.getAlarm() === null) {
-  await this.ctx.storage.setAlarm(Date.now() + 1000);
-}
-
-      for (const socket of this.ctx.getWebSockets()) {
-        try {
-          socket.send(JSON.stringify(tick));
-        } catch {
-          socket.close(1011, "Broadcast failed");
-        }
-      }
-
-      return Response.json({
-        status: "published",
-        symbol,
-        clients: this.ctx.getWebSockets().length,
-      });
-    }
-
     return new Response("Not found", { status: 404 });
   }
 
+  private ensureFeedConnected(): void {
+    if (
+      this.upstreamSocket &&
+      (
+        this.upstreamSocket.readyState === WebSocket.CONNECTING ||
+        this.upstreamSocket.readyState === WebSocket.OPEN
+      )
+    ) {
+      return;
+    }
+
+    this.connectToBiQuote();
+  }
+
+  private connectToBiQuote(): void {
+    this.feedStatus = "connecting";
+    this.upstreamBuffer = "";
+    this.handshakeComplete = false;
+
+    try {
+      const socket = new WebSocket(BIQUOTE_HUB);
+      this.upstreamSocket = socket;
+
+      socket.addEventListener("open", () => {
+        if (this.upstreamSocket !== socket) return;
+
+        this.feedStatus = "handshaking";
+
+        socket.send(
+          JSON.stringify({
+            protocol: "json",
+            version: 1,
+          }) + SIGNALR_SEPARATOR,
+        );
+      });
+
+      socket.addEventListener("message", (event) => {
+        if (this.upstreamSocket !== socket) return;
+
+        this.handleSignalRMessage(event.data);
+      });
+
+      socket.addEventListener("error", () => {
+        if (this.upstreamSocket !== socket) return;
+
+        this.feedStatus = "error";
+      });
+
+      socket.addEventListener("close", () => {
+        if (this.upstreamSocket !== socket) return;
+
+        this.upstreamSocket = null;
+        this.handshakeComplete = false;
+        this.feedStatus = "disconnected";
+
+        this.stopHeartbeat();
+        this.scheduleReconnect();
+      });
+    } catch {
+      this.feedStatus = "error";
+      this.upstreamSocket = null;
+      this.scheduleReconnect();
+    }
+  }
+
+  private handleSignalRMessage(data: unknown): void {
+    let message: string;
+
+    if (typeof data === "string") {
+      message = data;
+    } else if (data instanceof ArrayBuffer) {
+      message = new TextDecoder().decode(data);
+    } else {
+      return;
+    }
+
+    this.upstreamBuffer += message;
+
+    const frames = this.upstreamBuffer.split(SIGNALR_SEPARATOR);
+    this.upstreamBuffer = frames.pop() ?? "";
+
+    for (const frame of frames) {
+      if (!frame.trim()) continue;
+
+      let packet: Record<string, unknown>;
+
+      try {
+        packet = JSON.parse(frame);
+      } catch {
+        continue;
+      }
+
+      if (!this.handshakeComplete) {
+        if (packet.error) {
+          this.feedStatus = "error";
+          this.upstreamSocket?.close(1011, "SignalR handshake failed");
+          return;
+        }
+
+        this.handshakeComplete = true;
+        this.subscribeToSymbols();
+        return;
+      }
+
+      if (packet.type === 6) {
+        continue;
+      }
+
+      if (packet.type === 7) {
+        this.upstreamSocket?.close(1000, "SignalR closed");
+        return;
+      }
+
+      if (packet.type === 1 && packet.target === "ReceiveTick") {
+        const args = packet.arguments;
+
+        if (Array.isArray(args) && args.length > 0) {
+          this.handleTick(args[0]);
+        }
+      }
+    }
+  }
+
+  private subscribeToSymbols(): void {
+    const socket = this.upstreamSocket;
+
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      return;
+    }
+
+    socket.send(
+      JSON.stringify({
+        type: 1,
+        target: "Subscribe",
+        arguments: [Array.from(SYMBOLS)],
+        invocationId: "1",
+      }) + SIGNALR_SEPARATOR,
+    );
+
+    this.feedStatus = "subscribed";
+    this.reconnectAttempt = 0;
+    this.reconnectScheduled = false;
+
+    this.startHeartbeat();
+  }
+
+  private handleTick(raw: unknown): void {
+    if (!raw || typeof raw !== "object") return;
+
+    const tick = raw as Record<string, unknown>;
+
+    const symbol = tick.symbol;
+    const bid = Number(tick.bid);
+    const ask = Number(tick.ask);
+
+    if (
+      typeof symbol !== "string" ||
+      !SYMBOLS.includes(symbol as (typeof SYMBOLS)[number]) ||
+      !Number.isFinite(bid) ||
+      !Number.isFinite(ask) ||
+      bid <= 0 ||
+      ask < bid
+    ) {
+      return;
+    }
+
+    const receivedAt = new Date().toISOString();
+
+    const price: PriceTick = {
+      type: "tick",
+      symbol,
+      bid,
+      ask,
+      mid: Number.isFinite(Number(tick.mid))
+        ? Number(tick.mid)
+        : (bid + ask) / 2,
+      timestamp:
+        typeof tick.timestamp === "string"
+          ? tick.timestamp
+          : receivedAt,
+      receivedAt,
+      source: "BiQuote",
+    };
+
+    this.latestPrices[symbol] = price;
+    this.lastTickAt = receivedAt;
+    this.feedStatus = "live";
+
+    this.broadcast(price);
+    this.persistPricesIfDue();
+  }
+
+  private broadcast(tick: PriceTick): void {
+    const message = JSON.stringify(tick);
+
+    for (const socket of this.ctx.getWebSockets()) {
+      try {
+        socket.send(message);
+      } catch {
+        socket.close(1011, "Broadcast failed");
+      }
+    }
+  }
+
+  private persistPricesIfDue(): void {
+    const now = Date.now();
+
+    if (now - this.lastPersistAt < 5000) return;
+
+    this.lastPersistAt = now;
+
+    const snapshot = { ...this.latestPrices };
+
+    void this.ctx.storage
+      .put("latestPrices", snapshot)
+      .catch(() => {
+        this.lastPersistAt = 0;
+      });
+  }
+
+  private startHeartbeat(): void {
+    this.stopHeartbeat();
+
+    this.heartbeatTimer = setInterval(() => {
+      const socket = this.upstreamSocket;
+
+      if (socket?.readyState !== WebSocket.OPEN) return;
+
+      try {
+        socket.send(
+          JSON.stringify({ type: 6 }) + SIGNALR_SEPARATOR,
+        );
+      } catch {
+        socket.close(1011, "Heartbeat failed");
+      }
+    }, 15000);
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer !== null) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (this.reconnectScheduled) return;
+
+    const delay = Math.min(
+      5000 * Math.pow(2, this.reconnectAttempt),
+      60000,
+    );
+
+    this.reconnectAttempt++;
+    this.reconnectScheduled = true;
+
+    void this.ctx.storage.setAlarm(Date.now() + delay);
+  }
+
   async alarm(): Promise<void> {
-    await this.ctx.storage.put("latestPrices", this.latestPrices);
+    this.reconnectScheduled = false;
+
+    await this.ctx.storage.put(
+      "latestPrices",
+      this.latestPrices,
+    );
+
+    if (
+      !this.upstreamSocket ||
+      this.upstreamSocket.readyState !== WebSocket.OPEN
+    ) {
+      this.ensureFeedConnected();
+    }
+
+    await this.ctx.storage.setAlarm(
+      Date.now() + WATCHDOG_INTERVAL,
+    );
   }
 
   async webSocketMessage(
     socket: WebSocket,
     message: string | ArrayBuffer,
   ): Promise<void> {
-    try {
-      socket.send(
-        JSON.stringify({
-          type: "error",
-          message: "Client messages are not supported",
-        }),
-      );
-    } catch {
-      socket.close(1011, "Message handling failed");
-    }
+    // Downstream clients are receive-only.
   }
 
   async webSocketClose(
@@ -179,14 +401,17 @@ if (await this.ctx.storage.getAlarm() === null) {
     code: number,
     reason: string,
   ): Promise<void> {
-    // Cloudflare removes closed sockets from active connections.
+    // Cloudflare handles closed client connections.
   }
 
-  async webSocketError(socket: WebSocket, error: unknown): Promise<void> {
+  async webSocketError(
+    socket: WebSocket,
+    error: unknown,
+  ): Promise<void> {
     try {
-      socket.close(1011, "WebSocket error");
+      socket.close(1011, "Client connection error");
     } catch {
-      // Socket is already unavailable.
+      // Already closed.
     }
   }
 }
@@ -195,11 +420,7 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
 
-    if (
-      url.pathname === "/health" ||
-      url.pathname === "/ws" ||
-      url.pathname === "/publish"
-    ) {
+    if (url.pathname === "/health" || url.pathname === "/ws") {
       const id = env.PRICE_HUB.idFromName("trustmoney-main");
       const hub = env.PRICE_HUB.get(id);
 
@@ -209,6 +430,7 @@ export default {
     return Response.json({
       service: "trustmoney-price-feed",
       status: "running",
+      provider: "BiQuote",
     });
   },
 };
