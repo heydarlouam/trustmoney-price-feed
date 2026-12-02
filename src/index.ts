@@ -17,6 +17,7 @@ const WATCHDOG_INTERVAL = 12 * 60 * 1000;
 
 interface Env {
   PRICE_HUB: DurableObjectNamespace<PriceHub>;
+  TEST_TOKEN?: string;
 }
 
 interface PriceTick {
@@ -46,12 +47,18 @@ export class PriceHub extends DurableObject<Env> {
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private lastPersistAt = 0;
 
+  private testToken: string | undefined;
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
 
+    this.testToken = env.TEST_TOKEN;
+
     ctx.blockConcurrencyWhile(async () => {
       this.latestPrices =
-        (await ctx.storage.get<Record<string, PriceTick>>("latestPrices")) ?? {};
+        (await ctx.storage.get<Record<string, PriceTick>>(
+          "latestPrices",
+        )) ?? {};
     });
   }
 
@@ -60,12 +67,57 @@ export class PriceHub extends DurableObject<Env> {
 
     this.ensureFeedConnected();
 
-    if (await this.ctx.storage.getAlarm() === null) {
+    if ((await this.ctx.storage.getAlarm()) === null) {
       await this.ctx.storage.setAlarm(
         Date.now() + WATCHDOG_INTERVAL,
       );
     }
 
+    // Secure manual disconnect test
+    if (url.pathname === "/admin/test-disconnect") {
+      if (request.method !== "POST") {
+        return new Response("Method Not Allowed", {
+          status: 405,
+        });
+      }
+
+      const providedToken = request.headers.get("x-test-token");
+
+      if (
+        !this.testToken ||
+        providedToken !== this.testToken
+      ) {
+        return new Response("Unauthorized", {
+          status: 401,
+        });
+      }
+
+      if (
+        !this.upstreamSocket ||
+        this.upstreamSocket.readyState !== WebSocket.OPEN
+      ) {
+        return Response.json(
+          {
+            status: "not_connected",
+            feed: this.feedStatus,
+          },
+          { status: 409 },
+        );
+      }
+
+      this.upstreamSocket.close(
+        4000,
+        "Manual reconnect test",
+      );
+
+      return Response.json({
+        status: "disconnect_requested",
+        message:
+          "BiQuote connection will reconnect automatically",
+      });
+    }
+
+    // Health endpoint
     if (url.pathname === "/health") {
       return Response.json({
         status: "ok",
@@ -79,9 +131,15 @@ export class PriceHub extends DurableObject<Env> {
       });
     }
 
+    // Downstream WebSocket endpoint
     if (url.pathname === "/ws") {
-      if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
-        return new Response("WebSocket required", { status: 426 });
+      if (
+        request.headers.get("Upgrade")?.toLowerCase() !==
+        "websocket"
+      ) {
+        return new Response("WebSocket required", {
+          status: 426,
+        });
       }
 
       const pair = new WebSocketPair();
@@ -188,7 +246,10 @@ export class PriceHub extends DurableObject<Env> {
 
     this.upstreamBuffer += message;
 
-    const frames = this.upstreamBuffer.split(SIGNALR_SEPARATOR);
+    const frames = this.upstreamBuffer.split(
+      SIGNALR_SEPARATOR,
+    );
+
     this.upstreamBuffer = frames.pop() ?? "";
 
     for (const frame of frames) {
@@ -205,13 +266,16 @@ export class PriceHub extends DurableObject<Env> {
       if (!this.handshakeComplete) {
         if (packet.error) {
           this.feedStatus = "error";
-          this.upstreamSocket?.close(1011, "SignalR handshake failed");
+          this.upstreamSocket?.close(
+            1011,
+            "SignalR handshake failed",
+          );
           return;
         }
 
         this.handshakeComplete = true;
         this.subscribeToSymbols();
-        return;
+        continue;
       }
 
       if (packet.type === 6) {
@@ -219,11 +283,17 @@ export class PriceHub extends DurableObject<Env> {
       }
 
       if (packet.type === 7) {
-        this.upstreamSocket?.close(1000, "SignalR closed");
+        this.upstreamSocket?.close(
+          1000,
+          "SignalR closed",
+        );
         return;
       }
 
-      if (packet.type === 1 && packet.target === "ReceiveTick") {
+      if (
+        packet.type === 1 &&
+        packet.target === "ReceiveTick"
+      ) {
         const args = packet.arguments;
 
         if (Array.isArray(args) && args.length > 0) {
@@ -236,7 +306,10 @@ export class PriceHub extends DurableObject<Env> {
   private subscribeToSymbols(): void {
     const socket = this.upstreamSocket;
 
-    if (!socket || socket.readyState !== WebSocket.OPEN) {
+    if (
+      !socket ||
+      socket.readyState !== WebSocket.OPEN
+    ) {
       return;
     }
 
@@ -267,7 +340,9 @@ export class PriceHub extends DurableObject<Env> {
 
     if (
       typeof symbol !== "string" ||
-      !SYMBOLS.includes(symbol as (typeof SYMBOLS)[number]) ||
+      !SYMBOLS.includes(
+        symbol as (typeof SYMBOLS)[number],
+      ) ||
       !Number.isFinite(bid) ||
       !Number.isFinite(ask) ||
       bid <= 0 ||
@@ -336,11 +411,14 @@ export class PriceHub extends DurableObject<Env> {
     this.heartbeatTimer = setInterval(() => {
       const socket = this.upstreamSocket;
 
-      if (socket?.readyState !== WebSocket.OPEN) return;
+      if (socket?.readyState !== WebSocket.OPEN) {
+        return;
+      }
 
       try {
         socket.send(
-          JSON.stringify({ type: 6 }) + SIGNALR_SEPARATOR,
+          JSON.stringify({ type: 6 }) +
+            SIGNALR_SEPARATOR,
         );
       } catch {
         socket.close(1011, "Heartbeat failed");
@@ -366,7 +444,9 @@ export class PriceHub extends DurableObject<Env> {
     this.reconnectAttempt++;
     this.reconnectScheduled = true;
 
-    void this.ctx.storage.setAlarm(Date.now() + delay);
+    void this.ctx.storage.setAlarm(
+      Date.now() + delay,
+    );
   }
 
   async alarm(): Promise<void> {
@@ -384,9 +464,12 @@ export class PriceHub extends DurableObject<Env> {
       this.ensureFeedConnected();
     }
 
-    await this.ctx.storage.setAlarm(
-      Date.now() + WATCHDOG_INTERVAL,
-    );
+    // Do not overwrite a short reconnect alarm.
+    if (!this.reconnectScheduled) {
+      await this.ctx.storage.setAlarm(
+        Date.now() + WATCHDOG_INTERVAL,
+      );
+    }
   }
 
   async webSocketMessage(
@@ -417,11 +500,21 @@ export class PriceHub extends DurableObject<Env> {
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(
+    request: Request,
+    env: Env,
+  ): Promise<Response> {
     const url = new URL(request.url);
 
-    if (url.pathname === "/health" || url.pathname === "/ws") {
-      const id = env.PRICE_HUB.idFromName("trustmoney-main");
+    if (
+      url.pathname === "/health" ||
+      url.pathname === "/ws" ||
+      url.pathname === "/admin/test-disconnect"
+    ) {
+      const id = env.PRICE_HUB.idFromName(
+        "trustmoney-main",
+      );
+
       const hub = env.PRICE_HUB.get(id);
 
       return hub.fetch(request);
