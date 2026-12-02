@@ -1,1 +1,23 @@
 
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "trustmoney-price-feed",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-02",
+
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "PRICE_HUB",
+        "class_name": "PriceHub"
+      }
+    ]
+  },
+
+  "exports": {
+    "PriceHub": {
+      "type": "durable-object",
+      "storage": "sqlite"
+    }
+  }
+}
