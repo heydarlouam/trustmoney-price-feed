@@ -132,7 +132,9 @@ export class PriceHub extends DurableObject<Env> {
 
       this.latestPrices[symbol] = tick;
 
-      await this.ctx.storage.setAlarm(Date.now() + 1000);
+if (await this.ctx.storage.getAlarm() === null) {
+  await this.ctx.storage.setAlarm(Date.now() + 1000);
+}
 
       for (const socket of this.ctx.getWebSockets()) {
         try {
