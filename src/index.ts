@@ -439,25 +439,27 @@ export class PriceHub extends DurableObject<Env> {
   }
 
   private sweepStaleSymbols(): void {
-    for (const symbol of SYMBOLS) {
-      const tick = this.latestPrices[symbol];
-      if (!tick) continue;
+  const now = new Date().toISOString();
 
-      const state = this.computeMarketState(tick);
+  for (const symbol of SYMBOLS) {
+    const tick = this.latestPrices[symbol];
+    if (!tick) continue;
 
-      if (tick.marketState === state) continue;
+    const state = this.computeMarketState(tick);
+    tick.marketState = state;
 
-      tick.marketState = state;
-
+    if (state === "closed") {
+      // Closed symbols emit nothing on their own, so push the last
+      // known price with its state on every sweep.
       this.broadcast({
-        type: "market_state",
-        symbol,
-        marketState: state,
-        timestamp: new Date().toISOString(),
+        ...tick,
+        marketState: "closed",
+        timestamp: tick.timestamp,   // original tick time, not now
+        sweptAt: now,
       });
     }
   }
-
+}
   private broadcast(payload: object): void {
     const message = JSON.stringify(payload);
 
