@@ -12,11 +12,12 @@ const SYMBOLS = [
 
 const BIQUOTE_HUB = "wss://biquote.io/hubs/tick";
 const SIGNALR_SEPARATOR = "\x1e";
-const WATCHDOG_INTERVAL = 12 * 60 * 1000;
 
 // If a symbol's last tick (by its own timestamp) is older than this,
 // the market is considered closed. Same threshold BiQuote docs use.
 const MARKET_CLOSED_AFTER_MS = 5 * 60 * 1000;
+
+// The alarm doubles as watchdog, reconnect trigger and market-state sweep.
 const SWEEP_INTERVAL_MS = 15 * 1000;
 
 type MarketState = "open" | "closed";
@@ -52,7 +53,6 @@ export class PriceHub extends DurableObject<Env> {
   private reconnectScheduled = false;
 
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
-  private sweepTimer: ReturnType<typeof setInterval> | null = null;
   private lastPersistAt = 0;
 
   private testToken: string | undefined;
@@ -74,11 +74,10 @@ export class PriceHub extends DurableObject<Env> {
     const url = new URL(request.url);
 
     this.ensureFeedConnected();
-    this.ensureSweep();
 
     if ((await this.ctx.storage.getAlarm()) === null) {
       await this.ctx.storage.setAlarm(
-        Date.now() + WATCHDOG_INTERVAL,
+        Date.now() + SWEEP_INTERVAL_MS,
       );
     }
 
@@ -128,6 +127,9 @@ export class PriceHub extends DurableObject<Env> {
 
     // Health endpoint
     if (url.pathname === "/health") {
+      // Refresh states so the health output is never stale.
+      this.sweepStaleSymbols(false);
+
       return Response.json({
         status: "ok",
         service: "trustmoney-price-hub",
@@ -161,10 +163,11 @@ export class PriceHub extends DurableObject<Env> {
       const client = pair[0];
       const server = pair[1];
 
-      this.ctx.acceptWebSocket(server);
+      // Refresh market states WITHOUT broadcasting, so the new client
+      // gets a correct snapshot as its very first message.
+      this.sweepStaleSymbols(false);
 
-      // Make sure the snapshot sent to a new client has fresh market states
-      this.sweepStaleSymbols();
+      this.ctx.acceptWebSocket(server);
 
       server.send(
         JSON.stringify({
@@ -429,37 +432,46 @@ export class PriceHub extends DurableObject<Env> {
     this.persistPricesIfDue();
   }
 
-  private ensureSweep(): void {
-    if (this.sweepTimer !== null) return;
+  // Recomputes the market state of every symbol.
+  // emit = true  -> broadcast transitions and re-send closed symbols
+  //                 (closed markets produce no ticks on their own).
+  // emit = false -> only refresh the stored state.
+  private sweepStaleSymbols(emit = true): void {
+    const sweptAt = new Date().toISOString();
 
-    this.sweepTimer = setInterval(
-      () => this.sweepStaleSymbols(),
-      SWEEP_INTERVAL_MS,
-    );
-  }
+    for (const symbol of SYMBOLS) {
+      const tick = this.latestPrices[symbol];
+      if (!tick) continue;
 
-  private sweepStaleSymbols(): void {
-  const now = new Date().toISOString();
+      const previousState = tick.marketState;
+      const state = this.computeMarketState(tick);
 
-  for (const symbol of SYMBOLS) {
-    const tick = this.latestPrices[symbol];
-    if (!tick) continue;
+      tick.marketState = state;
 
-    const state = this.computeMarketState(tick);
-    tick.marketState = state;
+      if (!emit) continue;
 
-    if (state === "closed") {
-      // Closed symbols emit nothing on their own, so push the last
-      // known price with its state on every sweep.
-      this.broadcast({
-        ...tick,
-        marketState: "closed",
-        timestamp: tick.timestamp,   // original tick time, not now
-        sweptAt: now,
-      });
+      if (previousState && previousState !== state) {
+        this.broadcast({
+          type: "market_state",
+          symbol,
+          marketState: state,
+          timestamp: sweptAt,
+        });
+      }
+
+      if (state === "closed") {
+        // Push the last known price with its closed state on every sweep.
+        // `timestamp` stays the original tick time, not now.
+        this.broadcast({
+          ...tick,
+          type: "tick",
+          marketState: "closed",
+          sweptAt,
+        });
+      }
     }
   }
-}
+
   private broadcast(payload: object): void {
     const message = JSON.stringify(payload);
 
@@ -519,9 +531,11 @@ export class PriceHub extends DurableObject<Env> {
   private scheduleReconnect(): void {
     if (this.reconnectScheduled) return;
 
+    // Capped at the sweep interval so market-state sweeps never stall
+    // for long while the upstream feed is down.
     const delay = Math.min(
       5000 * Math.pow(2, this.reconnectAttempt),
-      60000,
+      SWEEP_INTERVAL_MS,
     );
 
     this.reconnectAttempt++;
@@ -532,27 +546,29 @@ export class PriceHub extends DurableObject<Env> {
     );
   }
 
+  // Alarm = watchdog + reconnect + market-state sweep.
+  // Unlike setInterval, it fires even after the object was evicted.
   async alarm(): Promise<void> {
     this.reconnectScheduled = false;
 
-    await this.ctx.storage.put(
-      "latestPrices",
-      this.latestPrices,
-    );
+    this.ensureFeedConnected();
 
-    if (
-      !this.upstreamSocket ||
-      this.upstreamSocket.readyState !== WebSocket.OPEN
-    ) {
-      this.ensureFeedConnected();
+    // Detect closed markets and push their state to clients.
+    this.sweepStaleSymbols(true);
+
+    try {
+      await this.ctx.storage.put(
+        "latestPrices",
+        this.latestPrices,
+      );
+    } catch {
+      // Persistence failure must never stop the alarm chain.
     }
-
-    this.ensureSweep();
 
     // Do not overwrite a short reconnect alarm.
     if (!this.reconnectScheduled) {
       await this.ctx.storage.setAlarm(
-        Date.now() + WATCHDOG_INTERVAL,
+        Date.now() + SWEEP_INTERVAL_MS,
       );
     }
   }
