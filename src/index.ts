@@ -1,4 +1,3 @@
-
 import { DurableObject } from "cloudflare:workers";
 
 const SYMBOLS = [
@@ -15,6 +14,13 @@ const BIQUOTE_HUB = "wss://biquote.io/hubs/tick";
 const SIGNALR_SEPARATOR = "\x1e";
 const WATCHDOG_INTERVAL = 12 * 60 * 1000;
 
+// If a symbol's last tick (by its own timestamp) is older than this,
+// the market is considered closed. Same threshold BiQuote docs use.
+const MARKET_CLOSED_AFTER_MS = 5 * 60 * 1000;
+const SWEEP_INTERVAL_MS = 15 * 1000;
+
+type MarketState = "open" | "closed";
+
 interface Env {
   PRICE_HUB: DurableObjectNamespace<PriceHub>;
   TEST_TOKEN?: string;
@@ -29,6 +35,7 @@ interface PriceTick {
   timestamp: string;
   receivedAt: string;
   source: string;
+  marketState?: MarketState;
 }
 
 export class PriceHub extends DurableObject<Env> {
@@ -45,6 +52,7 @@ export class PriceHub extends DurableObject<Env> {
   private reconnectScheduled = false;
 
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private sweepTimer: ReturnType<typeof setInterval> | null = null;
   private lastPersistAt = 0;
 
   private testToken: string | undefined;
@@ -66,6 +74,7 @@ export class PriceHub extends DurableObject<Env> {
     const url = new URL(request.url);
 
     this.ensureFeedConnected();
+    this.ensureSweep();
 
     if ((await this.ctx.storage.getAlarm()) === null) {
       await this.ctx.storage.setAlarm(
@@ -127,6 +136,12 @@ export class PriceHub extends DurableObject<Env> {
         clients: this.ctx.getWebSockets().length,
         symbols: Object.keys(this.latestPrices).length,
         lastTickAt: this.lastTickAt,
+        marketStates: Object.fromEntries(
+          SYMBOLS.map((s) => [
+            s,
+            this.latestPrices[s]?.marketState ?? "unknown",
+          ]),
+        ),
         timestamp: new Date().toISOString(),
       });
     }
@@ -147,6 +162,9 @@ export class PriceHub extends DurableObject<Env> {
       const server = pair[1];
 
       this.ctx.acceptWebSocket(server);
+
+      // Make sure the snapshot sent to a new client has fresh market states
+      this.sweepStaleSymbols();
 
       server.send(
         JSON.stringify({
@@ -329,6 +347,25 @@ export class PriceHub extends DurableObject<Env> {
     this.startHeartbeat();
   }
 
+  // Decide open/closed from the tick's own (exchange) timestamp.
+  // receivedAt is NOT used: on connect the hub replays the last known tick,
+  // which would make a closed market look open for a few minutes.
+  private computeMarketState(tick: PriceTick): MarketState {
+    const ts = Date.parse(tick.timestamp);
+
+    if (!Number.isFinite(ts)) {
+      const received = Date.parse(tick.receivedAt);
+      return Number.isFinite(received) &&
+        Date.now() - received < MARKET_CLOSED_AFTER_MS
+        ? "open"
+        : "closed";
+    }
+
+    return Date.now() - ts < MARKET_CLOSED_AFTER_MS
+      ? "open"
+      : "closed";
+  }
+
   private handleTick(raw: unknown): void {
     if (!raw || typeof raw !== "object") return;
 
@@ -369,16 +406,60 @@ export class PriceHub extends DurableObject<Env> {
       source: "BiQuote",
     };
 
+    price.marketState = this.computeMarketState(price);
+
+    const previousState = this.latestPrices[symbol]?.marketState;
+
     this.latestPrices[symbol] = price;
     this.lastTickAt = receivedAt;
     this.feedStatus = "live";
 
+    // Tick goes out first: the real-time path is never delayed.
     this.broadcast(price);
+
+    if (previousState && previousState !== price.marketState) {
+      this.broadcast({
+        type: "market_state",
+        symbol,
+        marketState: price.marketState,
+        timestamp: receivedAt,
+      });
+    }
+
     this.persistPricesIfDue();
   }
 
-  private broadcast(tick: PriceTick): void {
-    const message = JSON.stringify(tick);
+  private ensureSweep(): void {
+    if (this.sweepTimer !== null) return;
+
+    this.sweepTimer = setInterval(
+      () => this.sweepStaleSymbols(),
+      SWEEP_INTERVAL_MS,
+    );
+  }
+
+  private sweepStaleSymbols(): void {
+    for (const symbol of SYMBOLS) {
+      const tick = this.latestPrices[symbol];
+      if (!tick) continue;
+
+      const state = this.computeMarketState(tick);
+
+      if (tick.marketState === state) continue;
+
+      tick.marketState = state;
+
+      this.broadcast({
+        type: "market_state",
+        symbol,
+        marketState: state,
+        timestamp: new Date().toISOString(),
+      });
+    }
+  }
+
+  private broadcast(payload: object): void {
+    const message = JSON.stringify(payload);
 
     for (const socket of this.ctx.getWebSockets()) {
       try {
@@ -463,6 +544,8 @@ export class PriceHub extends DurableObject<Env> {
     ) {
       this.ensureFeedConnected();
     }
+
+    this.ensureSweep();
 
     // Do not overwrite a short reconnect alarm.
     if (!this.reconnectScheduled) {
