@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { parseBiQuoteMarketState } from "./market_state";
 import {
+  canAcceptLiveTick,
   effectiveMarketState,
   feedStatusMessage,
   isHealthyFeedStatus,
@@ -372,6 +373,9 @@ export class PriceHub extends DurableObject<Env> {
     );
 
     this.setFeedStatus("subscribed");
+    // Revalidate all symbols immediately after subscription so clients do not
+    // wait for the next watchdog alarm after a reconnect.
+    void this.refreshMarketStates();
     this.reconnectAttempt = 0;
     this.reconnectScheduled = false;
 
@@ -400,6 +404,17 @@ export class PriceHub extends DurableObject<Env> {
       return;
     }
 
+    // REST market state is authoritative. A SignalR tick must never reopen a
+    // symbol that BiQuote reports closed or whose state is still unknown.
+    if (
+      !canAcceptLiveTick(
+        this.feedStatus,
+        this.marketStates[symbol]?.marketState,
+      )
+    ) {
+      return;
+    }
+
     const receivedAt = new Date().toISOString();
 
     const price: PriceTick = {
@@ -419,25 +434,9 @@ export class PriceHub extends DurableObject<Env> {
     };
 
     price.marketState = "open";
-    const previousState = this.marketStates[symbol]?.marketState;
-    this.marketStates[symbol] = {
-      marketState: "open",
-      source: "BiQuote",
-      checkedAt: receivedAt,
-    };
     this.latestPrices[symbol] = price;
     this.lastTickAt = receivedAt;
     this.setFeedStatus("live");
-
-    if (previousState !== "open") {
-      this.broadcast({
-        type: "market_state",
-        symbol,
-        marketState: "open",
-        source: "BiQuote",
-        checkedAt: receivedAt,
-      });
-    }
     this.broadcast(price);
     this.persistPricesIfDue();
   }
@@ -508,6 +507,16 @@ export class PriceHub extends DurableObject<Env> {
   private setFeedStatus(status: FeedStatus): void {
     if (this.feedStatus === status) return;
     this.feedStatus = status;
+    if (!isHealthyFeedStatus(status)) {
+      const checkedAt = new Date().toISOString();
+      for (const symbol of SYMBOLS) {
+        this.marketStates[symbol] = {
+          marketState: "unknown",
+          source: "BiQuote",
+          checkedAt,
+        };
+      }
+    }
     this.broadcast(feedStatusMessage(status, new Date().toISOString()));
   }
 

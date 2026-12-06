@@ -59,15 +59,22 @@ heartbeat status messages.
 
 BiQuote REST market-state refreshes are permitted only while the upstream
 SignalR session is `subscribed` or `live`. While it is connecting,
-handshaking, disconnected, or errored, the Worker does not poll or publish
-market-state transitions. Both the health endpoint and a new connected
-handshake expose every symbol as `unknown` while the upstream session is
-unhealthy. Cached prices remain available as historical context, never as
-evidence that the market is open or closed.
+handshaking, disconnected, or errored, the Worker invalidates every market
+state to `unknown` and does not poll or publish market-state transitions.
+After a reconnect reaches `subscribed`, the Worker immediately refreshes all
+seven authoritative market states instead of waiting for the next watchdog
+alarm. Both the health endpoint and a new connected handshake expose every
+symbol as `unknown` while the upstream session is unhealthy. Cached prices
+remain available as historical context, never as evidence that the market is
+open or closed.
 
-A fresh valid SignalR tick moves the feed state to `live`. A reconnect moves
-through `connecting` → `handshaking` → `subscribed`, then back to `live`
-when the first valid tick arrives.
+A SignalR tick is accepted only when the upstream feed is healthy and the
+latest authoritative REST market state for that symbol is `open`. A tick
+cannot reopen a symbol reported `closed` or `unknown`; the first tick after a
+REST open-state confirmation is the first tradable tick. A fresh valid tick
+moves the feed state to `live`. A reconnect moves through `connecting` →
+`handshaking` → `subscribed`, then back to `live` when the first accepted
+tick arrives.
 
 ## Endpoints
 
