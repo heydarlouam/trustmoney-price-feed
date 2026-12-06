@@ -22,5 +22,7 @@ jobs:
           node-version: "22"
       - name: Install dependencies
         run: npm install
+      - name: Run Worker unit tests
+        run: npm test
       - name: Run TypeScript checks
         run: npm run typecheck
