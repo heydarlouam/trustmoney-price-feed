@@ -40,6 +40,35 @@ Market-state transitions use:
 
 Tradable `tick` messages are emitted from live SignalR `ReceiveTick` events. A retained last-known price is valuation context only and must not be treated as a fresh execution quote.
 
+## Upstream feed-session safety
+
+The Worker broadcasts a `feed_status` transition whenever its upstream SignalR
+session changes:
+
+```json
+{
+  "type": "feed_status",
+  "feed": "disconnected",
+  "timestamp": "2026-12-06T12:00:00.000Z"
+}
+```
+
+Allowed values are `connecting`, `handshaking`, `subscribed`, `live`,
+`disconnected`, and `error`. The Worker emits only transitions, not repeated
+heartbeat status messages.
+
+BiQuote REST market-state refreshes are permitted only while the upstream
+SignalR session is `subscribed` or `live`. While it is connecting,
+handshaking, disconnected, or errored, the Worker does not poll or publish
+market-state transitions. Both the health endpoint and a new connected
+handshake expose every symbol as `unknown` while the upstream session is
+unhealthy. Cached prices remain available as historical context, never as
+evidence that the market is open or closed.
+
+A fresh valid SignalR tick moves the feed state to `live`. A reconnect moves
+through `connecting` → `handshaking` → `subscribed`, then back to `live`
+when the first valid tick arrives.
+
 ## Endpoints
 
 - `GET /health`
