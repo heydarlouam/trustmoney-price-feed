@@ -516,9 +516,6 @@ export class PriceHub extends DurableObject<Env> {
           checkedAt,
         };
       }
-      void this.ctx.storage.put("marketStates", this.marketStates).catch(() => {
-        // Feed status remains fail-closed in memory if persistence fails.
-      });
     }
     this.broadcast(feedStatusMessage(status, new Date().toISOString()));
   }
