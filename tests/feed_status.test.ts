@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  canAcceptLiveTick,
   effectiveMarketState,
   feedStatusMessage,
   isHealthyFeedStatus,
@@ -48,4 +49,16 @@ test("feed status event has the Engine contract shape", () => {
       timestamp: "2026-12-06T16:00:00.000Z",
     },
   );
+});
+
+
+test("live ticks require a healthy feed and authoritative open market state", () => {
+  assert.equal(canAcceptLiveTick("subscribed", "open"), true);
+  assert.equal(canAcceptLiveTick("live", "open"), true);
+  for (const status of ["connecting", "handshaking", "disconnected", "error"] as const) {
+    assert.equal(canAcceptLiveTick(status, "open"), false);
+  }
+  assert.equal(canAcceptLiveTick("live", "closed"), false);
+  assert.equal(canAcceptLiveTick("subscribed", "unknown"), false);
+  assert.equal(canAcceptLiveTick("live", undefined), false);
 });
