@@ -134,8 +134,6 @@ export class PriceHub extends DurableObject<Env> {
 
     // Health endpoint
     if (url.pathname === "/health") {
-      await this.refreshMarketStates();
-
       return Response.json({
         status: "ok",
         service: "trustmoney-price-hub",
