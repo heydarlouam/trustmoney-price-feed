@@ -440,7 +440,37 @@ export class PriceHub extends DurableObject<Env> {
         ) {
           throw new Error("biquote_market_state_payload_invalid");
         }
-        return { symbol, marketState: payload.marketState as "open" | "closed" };
+        const bid = Number("bid" in payload ? payload.bid : NaN);
+        const ask = Number("ask" in payload ? payload.ask : NaN);
+        const mid = Number("mid" in payload ? payload.mid : NaN);
+        const timestamp =
+          "timestamp" in payload && typeof payload.timestamp === "string"
+            ? payload.timestamp
+            : "";
+        const parsedTimestamp = Date.parse(timestamp);
+        const valuationQuote =
+          Number.isFinite(bid) && bid > 0 &&
+          Number.isFinite(ask) && ask >= bid &&
+          Number.isFinite(parsedTimestamp)
+            ? {
+                type: "tick" as const,
+                symbol,
+                bid,
+                ask,
+                mid: Number.isFinite(mid) && mid >= bid && mid <= ask
+                  ? mid
+                  : (bid + ask) / 2,
+                timestamp,
+                receivedAt: checkedAt,
+                source: "BiQuote",
+                marketState: "closed" as const,
+              }
+            : null;
+        return {
+          symbol,
+          marketState: payload.marketState as "open" | "closed",
+          valuationQuote,
+        };
       }),
     );
 
@@ -456,6 +486,16 @@ export class PriceHub extends DurableObject<Env> {
       };
       const cached = this.latestPrices[symbol];
       if (cached) cached.marketState = marketState;
+      if (marketState === "closed" && result.status === "fulfilled") {
+        const restQuote = result.value.valuationQuote;
+        if (restQuote) {
+          const currentTimestamp = cached ? Date.parse(cached.timestamp) : NaN;
+          if (!cached || !Number.isFinite(currentTimestamp) ||
+              Date.parse(restQuote.timestamp) > currentTimestamp) {
+            this.latestPrices[symbol] = restQuote;
+          }
+        }
+      }
       if (previous !== marketState) {
         this.broadcast({
           type: "market_state",
