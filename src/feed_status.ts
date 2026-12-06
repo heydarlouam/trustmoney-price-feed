@@ -19,6 +19,13 @@ export function effectiveMarketState(
   return isHealthyFeedStatus(feedStatus) ? marketState : "unknown";
 }
 
+export function canAcceptLiveTick(
+  feedStatus: FeedStatus,
+  marketState: MarketState | undefined,
+): boolean {
+  return isHealthyFeedStatus(feedStatus) && marketState === "open";
+}
+
 export function feedStatusMessage(
   status: FeedStatus,
   timestamp: string,
