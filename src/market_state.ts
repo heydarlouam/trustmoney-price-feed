@@ -39,6 +39,7 @@ export function parseBiQuoteMarketState(
   const timestamp = typeof record.timestamp === "string" ? record.timestamp : "";
   const parsedTimestamp = Date.parse(timestamp);
   const validQuote =
+    record.marketState === "closed" &&
     Number.isFinite(bid) &&
     bid > 0 &&
     Number.isFinite(ask) &&
