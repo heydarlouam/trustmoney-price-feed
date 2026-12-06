@@ -1,5 +1,11 @@
 import { DurableObject } from "cloudflare:workers";
 import { parseBiQuoteMarketState } from "./market_state";
+import {
+  effectiveMarketState,
+  feedStatusMessage,
+  isHealthyFeedStatus,
+  type FeedStatus,
+} from "./feed_status";
 
 const SYMBOLS = [
   "XAUUSD",
@@ -50,7 +56,7 @@ export class PriceHub extends DurableObject<Env> {
   private upstreamBuffer = "";
   private handshakeComplete = false;
 
-  private feedStatus = "disconnected";
+  private feedStatus: FeedStatus = "disconnected";
   private lastTickAt: string | null = null;
 
   private reconnectAttempt = 0;
@@ -146,7 +152,10 @@ export class PriceHub extends DurableObject<Env> {
         marketStates: Object.fromEntries(
           SYMBOLS.map((s) => [
             s,
-            this.marketStates[s]?.marketState ?? "unknown",
+            effectiveMarketState(
+              this.feedStatus,
+              this.marketStates[s]?.marketState ?? "unknown",
+            ),
           ]),
         ),
         timestamp: new Date().toISOString(),
@@ -180,7 +189,21 @@ export class PriceHub extends DurableObject<Env> {
           provider: "BiQuote",
           feed: this.feedStatus,
           prices: this.latestPrices,
-          marketStates: this.marketStates,
+          marketStates: Object.fromEntries(
+            SYMBOLS.map((symbol) => [
+              symbol,
+              {
+                ...(this.marketStates[symbol] ?? {
+                  source: "BiQuote" as const,
+                  checkedAt: new Date().toISOString(),
+                }),
+                marketState: effectiveMarketState(
+                  this.feedStatus,
+                  this.marketStates[symbol]?.marketState ?? "unknown",
+                ),
+              },
+            ]),
+          ),
           timestamp: new Date().toISOString(),
         }),
       );
@@ -209,7 +232,7 @@ export class PriceHub extends DurableObject<Env> {
   }
 
   private connectToBiQuote(): void {
-    this.feedStatus = "connecting";
+    this.setFeedStatus("connecting");
     this.upstreamBuffer = "";
     this.handshakeComplete = false;
 
@@ -220,7 +243,7 @@ export class PriceHub extends DurableObject<Env> {
       socket.addEventListener("open", () => {
         if (this.upstreamSocket !== socket) return;
 
-        this.feedStatus = "handshaking";
+        this.setFeedStatus("handshaking");
 
         socket.send(
           JSON.stringify({
@@ -239,7 +262,7 @@ export class PriceHub extends DurableObject<Env> {
       socket.addEventListener("error", () => {
         if (this.upstreamSocket !== socket) return;
 
-        this.feedStatus = "error";
+        this.setFeedStatus("error");
       });
 
       socket.addEventListener("close", () => {
@@ -247,13 +270,13 @@ export class PriceHub extends DurableObject<Env> {
 
         this.upstreamSocket = null;
         this.handshakeComplete = false;
-        this.feedStatus = "disconnected";
+        this.setFeedStatus("disconnected");
 
         this.stopHeartbeat();
         this.scheduleReconnect();
       });
     } catch {
-      this.feedStatus = "error";
+      this.setFeedStatus("error");
       this.upstreamSocket = null;
       this.scheduleReconnect();
     }
@@ -291,7 +314,7 @@ export class PriceHub extends DurableObject<Env> {
 
       if (!this.handshakeComplete) {
         if (packet.error) {
-          this.feedStatus = "error";
+          this.setFeedStatus("error");
           this.upstreamSocket?.close(
             1011,
             "SignalR handshake failed",
@@ -348,7 +371,7 @@ export class PriceHub extends DurableObject<Env> {
       }) + SIGNALR_SEPARATOR,
     );
 
-    this.feedStatus = "subscribed";
+    this.setFeedStatus("subscribed");
     this.reconnectAttempt = 0;
     this.reconnectScheduled = false;
 
@@ -404,7 +427,7 @@ export class PriceHub extends DurableObject<Env> {
     };
     this.latestPrices[symbol] = price;
     this.lastTickAt = receivedAt;
-    this.feedStatus = "live";
+    this.setFeedStatus("live");
 
     if (previousState !== "open") {
       this.broadcast({
@@ -419,9 +442,11 @@ export class PriceHub extends DurableObject<Env> {
     this.persistPricesIfDue();
   }
 
-  // BiQuote REST marketState is authoritative. A failure for one symbol
-  // must not block the other symbols; unknown is fail-closed for execution.
+  // BiQuote REST marketState is authoritative only while SignalR is healthy.
+  // A disconnected upstream feed must never be mistaken for a closed market.
   private async refreshMarketStates(): Promise<void> {
+    if (!isHealthyFeedStatus(this.feedStatus)) return;
+
     const checkedAt = new Date().toISOString();
     const results = await Promise.allSettled(
       SYMBOLS.map(async (symbol) => {
@@ -478,6 +503,12 @@ export class PriceHub extends DurableObject<Env> {
     } catch {
       // A storage error must not terminate market-state polling.
     }
+  }
+
+  private setFeedStatus(status: FeedStatus): void {
+    if (this.feedStatus === status) return;
+    this.feedStatus = status;
+    this.broadcast(feedStatusMessage(status, new Date().toISOString()));
   }
 
   private broadcast(payload: object): void {
