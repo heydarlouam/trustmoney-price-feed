@@ -31,12 +31,16 @@ async function main() {
     let message;
     try { message = JSON.parse(String(event.data)); }
     catch { return; }
-    const waiter = waiters.shift();
-    if (waiter) waiter(message);
-    else queue.push(message);
+    const waiterIndex = waiters.findIndex((waiter) => waiter.predicate(message));
+    if (waiterIndex >= 0) {
+      const [waiter] = waiters.splice(waiterIndex, 1);
+      waiter.resolve(message);
+    } else {
+      queue.push(message);
+    }
   });
   socket.addEventListener("error", () => {
-    while (waiters.length) waiters.shift()(null);
+    while (waiters.length) waiters.shift().resolve(null);
   });
 
   const nextMessage = async (predicate, ms = 15000) => {
@@ -47,7 +51,7 @@ async function main() {
         const poll = () => {
           const i = queue.findIndex(predicate);
           if (i >= 0) resolve(queue.splice(i, 1)[0]);
-          else waiters.push(resolve);
+          else waiters.push({ predicate, resolve });
         };
         poll();
       }),
