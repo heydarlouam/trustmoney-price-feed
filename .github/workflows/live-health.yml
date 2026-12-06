@@ -1,0 +1,54 @@
+name: Live Cloudflare Worker Health
+
+on:
+  push:
+    branches:
+      - "test/live-cloudflare-health"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  live-health:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check deployed Worker health endpoint
+        env:
+          WORKER_URL: https://trustmoney-price-feed.amintrade2777.workers.dev
+        run: |
+          set -euo pipefail
+          echo "Checking $WORKER_URL/health"
+          for attempt in $(seq 1 24); do
+            if curl --fail --silent --show-error --max-time 15 "$WORKER_URL/health" -o health.json; then
+              cat health.json
+              if node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const h = JSON.parse(fs.readFileSync('health.json', 'utf8'));
+          const required = ['XAUUSD', 'XAGUSD', 'BTCUSD', 'ETHUSD', 'UKOIL', 'USOIL', 'US30'];
+          const failures = [];
+          if (h.status !== 'ok') failures.push(`status=${h.status}`);
+          if (h.service !== 'trustmoney-price-hub') failures.push(`service=${h.service}`);
+          if (h.provider !== 'BiQuote') failures.push(`provider=${h.provider}`);
+          if (h.feed !== 'live') failures.push(`feed=${h.feed} (waiting for live ticks)`);
+          if (h.symbols !== 7) failures.push(`symbols=${h.symbols} (expected 7)`);
+          for (const symbol of required) {
+            if (!Object.hasOwn(h.marketStates ?? {}, symbol)) failures.push(`missing market state: ${symbol}`);
+          }
+          if (!h.lastTickAt) failures.push('lastTickAt is empty');
+          if (failures.length) {
+            console.error(failures.join('\\n'));
+            process.exit(1);
+          }
+          console.log('PASS: Worker is live and all seven symbols are present.');
+          NODE
+              then
+                exit 0
+              fi
+            fi
+            echo "Attempt $attempt/24 did not reach a healthy live state; retrying in 5 seconds."
+            sleep 5
+          done
+          echo "FAIL: Worker did not reach a healthy live state within 2 minutes."
+          exit 1
