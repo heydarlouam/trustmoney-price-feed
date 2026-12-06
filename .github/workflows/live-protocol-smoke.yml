@@ -1,0 +1,23 @@
+name: Live Worker Protocol Smoke
+
+on:
+  push:
+    branches:
+      - "test/live-worker-protocol-after-deploy"
+
+permissions:
+  contents: read
+
+jobs:
+  live-protocol:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Verify live Worker HTTP and WebSocket contract
+        env:
+          PRICE_WORKER_TEST_TOKEN: ${{ secrets.PRICE_WORKER_TEST_TOKEN }}
+        run: node scripts/live_protocol_smoke.mjs
