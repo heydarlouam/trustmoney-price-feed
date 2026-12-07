@@ -204,6 +204,49 @@ test("recovery-required symbol is isolated while healthy symbols complete resume
 });
 
 
+test("journal outage recovery replays accepted prefix then remains blocked",()=>{
+  const storage=new SqliteStorage();
+  try {
+    const journal=new TickJournal(storage);
+    journal.beginUpstreamSession();
+    const event=journal.appendTick(tick());
+    assert.equal(event.accepted,true);
+    if(!event.accepted)return;
+    journal.markRecoveryRequired("XAUUSD","tick_journal_state_unavailable");
+    const protocol=new TickDeliveryProtocol(journal);
+    const socket=new FakeSocket();
+    protocol.initializeSocket(socket);
+    protocol.handleMessage(socket,resume());
+    assert.equal(socket.messages.some(m=>m.type==="tick_event"&&m.eventId===event.event.eventId),true);
+    protocol.handleMessage(socket,{
+      type:"ack",protocolVersion:1,symbol:"XAUUSD",sequence:1,
+      streamEpoch:1,eventId:event.event.eventId,
+    });
+    const xau=socket.messages.filter(m=>m.symbol==="XAUUSD");
+    assert.equal(xau.find(m=>m.type==="replay_complete")?.recoveryRequired,true);
+    assert.equal(xau.at(-1)?.type,"recovery_required");
+    assert.equal(journal.getCursor("XAUUSD").recoveryRequired,true);
+  } finally { storage.close(); }
+});
+
+test("retention gap discovered during resume is not replayed as a safe prefix",()=>{
+  const storage=new SqliteStorage();
+  try {
+    const journal=new TickJournal(storage);
+    journal.beginUpstreamSession();
+    journal.appendTick(tick());
+    journal.appendTick(tick());
+    journal.markRecoveryRequired("XAUUSD","upstream_feed_disconnected");
+    storage.sql.exec("DELETE FROM tick_events WHERE symbol=? AND sequence=?","XAUUSD",1);
+    const protocol=new TickDeliveryProtocol(journal);
+    const socket=new FakeSocket();
+    protocol.initializeSocket(socket);
+    protocol.handleMessage(socket,resume());
+    assert.equal(socket.messages.some(m=>m.type==="tick_event"&&m.symbol==="XAUUSD"),false);
+    assert.equal(socket.messages.find(m=>m.type==="recovery_required"&&m.symbol==="XAUUSD")?.reason,"worker_retention_gap");
+  } finally { storage.close(); }
+});
+
 test("upstream interruption replays accepted events before requiring recovery",()=>{
   const storage=new SqliteStorage();
   try {
