@@ -478,17 +478,6 @@ export class PriceHub extends DurableObject<Env> {
       marketState: "unknown",
     };
 
-    const result = this.tickJournal.appendTick({
-      symbol: symbol as PriceSymbol,
-      bid,
-      ask,
-      mid,
-      timestamp: price.timestamp,
-      receivedAt,
-      source: "BiQuote",
-      marketState: "open",
-    });
-
     this.lastTickAt = receivedAt;
     this.setFeedStatus("live");
 
@@ -505,6 +494,17 @@ export class PriceHub extends DurableObject<Env> {
       this.persistPricesIfDue();
       return;
     }
+
+    const result = this.tickJournal.appendTick({
+      symbol: symbol as PriceSymbol,
+      bid,
+      ask,
+      mid,
+      timestamp: price.timestamp,
+      receivedAt,
+      source: "BiQuote",
+      marketState: "open",
+    });
 
     if (!result.accepted) {
       // Latest price remains valuation context only. It is not broadcast as
