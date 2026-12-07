@@ -57,6 +57,40 @@ test("replays through a fixed high-watermark before newer live Ticks",()=>{
   } finally { storage.close(); }
 });
 
+test("same Engine socket must resume again after upstream reconnect",()=>{
+  const storage=new SqliteStorage();
+  try {
+    let n=0;
+    const journal=new TickJournal(storage,{eventIdFactory:()=>`evt-${++n}`});
+    journal.beginUpstreamSession();
+    const event=journal.appendTick(tick());
+    assert.equal(event.accepted,true);
+    if(!event.accepted)return;
+    const protocol=new TickDeliveryProtocol(journal);
+    const socket=new FakeSocket();
+    protocol.initializeSocket(socket);
+    protocol.handleMessage(socket,resume());
+    assert.equal(socket.messages.some(m=>m.type==="tick_event"),true);
+
+    journal.markUpstreamDisconnected();
+    protocol.requestResumeAfterUpstreamReconnect(socket);
+    assert.equal(socket.messages.at(-1)?.type,"resume_required");
+    protocol.handleMessage(socket,resume());
+    assert.equal(
+      socket.messages.filter(m=>m.type==="tick_event"&&m.symbol==="XAUUSD").length,
+      2,
+    );
+    protocol.handleMessage(socket,{
+      type:"ack",protocolVersion:1,symbol:"XAUUSD",sequence:1,
+      streamEpoch:1,eventId:event.event.eventId,
+    });
+    const xau=socket.messages.filter(m=>m.symbol==="XAUUSD");
+    assert.equal(xau.find(m=>m.type==="replay_complete")?.recoveryRequired,true);
+    assert.equal(xau.at(-1)?.type,"recovery_required");
+    assert.equal(journal.getCursor("XAUUSD").recoveryRequired,true);
+  } finally { storage.close(); }
+});
+
 test("socket send failure leaves the Tick durable and replayable without recovery",()=>{
   const storage=new SqliteStorage();
   try {
