@@ -417,8 +417,15 @@ export class PriceHub extends DurableObject<Env> {
     );
 
     try {
+      const previousEpoch = this.tickJournal.getCurrentStreamEpoch();
       this.tickJournal.beginUpstreamSession();
       this.loadRecoveryCache();
+      const engineSocket = this.getConsumerSocket();
+      if (previousEpoch > 0 && engineSocket) {
+        this.tickDelivery.requestResumeAfterUpstreamReconnect(
+          engineSocket as unknown as DeliverySocket,
+        );
+      }
     } catch {
       this.setFeedStatus("error");
       socket.close(1011, "Tick journal unavailable");
@@ -427,12 +434,6 @@ export class PriceHub extends DurableObject<Env> {
 
     this.setFeedStatus("subscribed");
     this.broadcastRecoveryRequired();
-    const engineSocket = this.getConsumerSocket();
-    if (engineSocket) {
-      this.tickDelivery.requestResumeAfterUpstreamReconnect(
-        engineSocket as unknown as DeliverySocket,
-      );
-    }
     // Revalidate all symbols immediately after subscription so clients do not
     // wait for the next watchdog alarm after a reconnect.
     void this.refreshMarketStates();
