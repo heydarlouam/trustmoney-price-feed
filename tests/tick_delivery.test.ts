@@ -57,6 +57,35 @@ test("replays through a fixed high-watermark before newer live Ticks",()=>{
   } finally { storage.close(); }
 });
 
+test("socket send failure leaves the Tick durable and replayable without recovery",()=>{
+  const storage=new SqliteStorage();
+  try {
+    const journal=new TickJournal(storage);
+    journal.beginUpstreamSession();
+    const event=journal.appendTick(tick());
+    assert.equal(event.accepted,true);
+    if(!event.accepted)return;
+    class BrokenSocket extends FakeSocket {
+      send(_data:string):void { throw new Error("socket_closed"); }
+    }
+    const protocol=new TickDeliveryProtocol(journal);
+    const broken=new BrokenSocket();
+    protocol.initializeSocket(broken);
+    protocol.handleMessage(broken,resume());
+    assert.equal(journal.getCursor("XAUUSD").recoveryRequired,false);
+    assert.equal(journal.getUnackedCount("XAUUSD"),1);
+
+    const replacement=new FakeSocket();
+    protocol.initializeSocket(replacement);
+    protocol.handleMessage(replacement,resume());
+    assert.deepEqual(
+      replacement.messages.filter(m=>m.type==="tick_event").map(m=>m.eventId),
+      [event.event.eventId],
+    );
+    assert.equal(journal.getCursor("XAUUSD").recoveryRequired,false);
+  } finally { storage.close(); }
+});
+
 test("ACK cannot skip or acknowledge a Tick that was not sent",()=>{
   const storage=new SqliteStorage();
   try {
