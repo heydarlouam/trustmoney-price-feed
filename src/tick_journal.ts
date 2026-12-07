@@ -213,7 +213,14 @@ export class TickJournal {
       const pending = this.rows("SELECT sequence FROM tick_events WHERE symbol=? AND sequence>? ORDER BY sequence",symbol,engine.sequence);
       const expected = Math.max(0,latest-engine.sequence);
       if ((pending.length !== expected || !pending.every((r,i) => Number(r.sequence) === engine.sequence+i+1)) && reason === null) reason = "worker_retention_gap";
-      if (reason !== null) this.setRecovery(symbol,reason);
+      if (reason !== null) {
+        // A newly detected cursor/retention gap is more specific and more
+        // restrictive than an earlier replayable interruption reason.
+        this.storage.sql.exec(
+          "UPDATE tick_cursors SET recovery_required=1,recovery_reason=? WHERE symbol=?",
+          reason, symbol,
+        );
+      }
       c = this.getCursor(symbol);
       return {
         symbol, acknowledgedSequence: c.ackedSequence, highWatermark: latest,
