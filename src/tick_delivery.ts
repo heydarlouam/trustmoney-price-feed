@@ -1,4 +1,4 @@
-import { PRICE_SYMBOLS, TICK_PROTOCOL_VERSION, TickJournal, TickJournalError, type EngineCursor, type PriceSymbol } from "./tick_journal";
+import { PRICE_SYMBOLS, TICK_PROTOCOL_VERSION, TickJournal, TickJournalError, type EngineCursor, type PriceSymbol } from "./tick_journal.ts";
 
 export interface DeliverySocket {
   send(data: string): void;
