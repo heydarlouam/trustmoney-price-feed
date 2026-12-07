@@ -1,0 +1,85 @@
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+import { PRICE_SYMBOLS, TickJournal, type TickJournalStorage } from "../src/tick_journal.ts";
+import { TickDeliveryProtocol, type DeliverySocket } from "../src/tick_delivery.ts";
+
+class SqliteStorage implements TickJournalStorage {
+  readonly db: DatabaseSync;
+  readonly sql: TickJournalStorage["sql"];
+  constructor() {
+    this.db = new DatabaseSync(":memory:");
+    this.sql = { exec: (query,...values) => {
+      const stmt=this.db.prepare(query);
+      if (/^\s*(SELECT|PRAGMA)/i.test(query)) return {toArray:()=>stmt.all(...(values as (string|number|null)[])) as Record<string,unknown>[]};
+      stmt.run(...(values as (string|number|null)[])); return {toArray:()=>[]};
+    }};
+  }
+  transactionSync<T>(fn:()=>T):T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try { const result=fn(); this.db.exec("COMMIT"); return result; }
+    catch(e) { this.db.exec("ROLLBACK"); throw e; }
+  }
+  close():void { this.db.close(); }
+}
+class FakeSocket implements DeliverySocket {
+  messages: Record<string,unknown>[] = [];
+  private attachment: unknown = null;
+  send(data:string):void { this.messages.push(JSON.parse(data) as Record<string,unknown>); }
+  serializeAttachment(value:unknown):void { this.attachment=structuredClone(value); }
+  deserializeAttachment():unknown { return this.attachment; }
+}
+const tick=(symbol:typeof PRICE_SYMBOLS[number]="XAUUSD")=>({
+  symbol,bid:100,ask:101,mid:100.5,timestamp:"2026-12-07T00:00:00Z",
+  receivedAt:"2026-12-07T00:00:00.100Z",source:"BiQuote" as const,marketState:"open" as const,
+});
+const resume=()=>({type:"resume",protocolVersion:1,cursors:Object.fromEntries(PRICE_SYMBOLS.map(s=>[s,{sequence:0,streamEpoch:0}]))});
+
+test("replays through a fixed high-watermark before newer live Ticks",()=>{
+  const storage=new SqliteStorage();
+  try {
+    let n=0; const journal=new TickJournal(storage,{eventIdFactory:()=>`evt-${++n}`});
+    journal.beginUpstreamSession();
+    const first=journal.appendTick(tick()),second=journal.appendTick(tick());
+    assert.equal(first.accepted,true); assert.equal(second.accepted,true);
+    if(!first.accepted||!second.accepted)return;
+    const protocol=new TickDeliveryProtocol(journal,8),socket=new FakeSocket();
+    protocol.initializeSocket(socket); protocol.handleMessage(socket,resume());
+    assert.deepEqual(socket.messages.filter(m=>m.type==="tick_event").map(m=>m.sequence),[1,2]);
+    const third=journal.appendTick(tick()); assert.equal(third.accepted,true);
+    protocol.publish(socket,"XAUUSD");
+    assert.deepEqual(socket.messages.filter(m=>m.type==="tick_event").map(m=>m.sequence),[1,2]);
+    protocol.handleMessage(socket,{type:"ack",protocolVersion:1,symbol:"XAUUSD",sequence:1,streamEpoch:1,eventId:first.event.eventId});
+    assert.equal(socket.messages.some(m=>m.type==="replay_complete"&&m.symbol==="XAUUSD"),false);
+    protocol.handleMessage(socket,{type:"ack",protocolVersion:1,symbol:"XAUUSD",sequence:2,streamEpoch:1,eventId:second.event.eventId});
+    const messages=socket.messages.filter(m=>["tick_event","replay_complete"].includes(String(m.type))&&m.symbol==="XAUUSD");
+    assert.deepEqual(messages.map(m=>m.type==="tick_event"?`tick:${m.sequence}`:"replay_complete"),["tick:1","tick:2","replay_complete","tick:3"]);
+  } finally { storage.close(); }
+});
+
+test("ACK cannot skip or acknowledge a Tick that was not sent",()=>{
+  const storage=new SqliteStorage();
+  try {
+    const journal=new TickJournal(storage); journal.beginUpstreamSession();
+    const event=journal.appendTick(tick()); assert.equal(event.accepted,true); if(!event.accepted)return;
+    const protocol=new TickDeliveryProtocol(journal),socket=new FakeSocket();
+    protocol.initializeSocket(socket); protocol.handleMessage(socket,resume());
+    protocol.handleMessage(socket,{type:"ack",protocolVersion:1,symbol:"XAUUSD",sequence:2,streamEpoch:1,eventId:"not-sent"});
+    assert.equal(socket.messages.at(-1)?.code,"ack_for_unsent_tick");
+    protocol.handleMessage(socket,{type:"ack",protocolVersion:1,symbol:"XAUUSD",sequence:1,streamEpoch:1,eventId:event.event.eventId});
+    assert.equal(journal.getCursor("XAUUSD").ackedSequence,1);
+  } finally { storage.close(); }
+});
+
+test("recovery-required symbol is isolated while healthy symbols complete resume",()=>{
+  const storage=new SqliteStorage();
+  try {
+    const journal=new TickJournal(storage); journal.beginUpstreamSession();
+    journal.appendTick(tick()); journal.markRecoveryRequired("XAUUSD","test_gap");
+    const protocol=new TickDeliveryProtocol(journal),socket=new FakeSocket();
+    protocol.initializeSocket(socket); protocol.handleMessage(socket,resume());
+    assert.equal(socket.messages.some(m=>m.type==="recovery_required"&&m.symbol==="XAUUSD"),true);
+    assert.equal(socket.messages.some(m=>m.type==="replay_complete"&&m.symbol==="BTCUSD"),true);
+    assert.equal(socket.messages.some(m=>m.type==="tick_event"&&m.symbol==="XAUUSD"),false);
+  } finally { storage.close(); }
+});

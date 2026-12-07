@@ -27,18 +27,21 @@ export interface ResumeState {
   recoveryRequired: boolean; recoveryReason: string | null;
 }
 export class TickJournalError extends Error {
-  constructor(readonly code: string) { super(code); this.name = "TickJournalError"; }
+  readonly code: string;
+  constructor(code: string) { super(code); this.code = code; this.name = "TickJournalError"; }
 }
 export type AppendResult =
   | { accepted: true; event: TickEvent }
   | { accepted: false; recoveryRequired: true; reason: string };
 
 export class TickJournal {
+  private readonly storage: TickJournalStorage;
   private readonly maxUnacked: number;
   private readonly makeEventId: () => string;
-  constructor(private readonly storage: TickJournalStorage, options: {
+  constructor(storage: TickJournalStorage, options: {
     maxUnackedTicksPerSymbol?: number; eventIdFactory?: () => string;
   } = {}) {
+    this.storage = storage;
     this.maxUnacked = options.maxUnackedTicksPerSymbol ?? DEFAULT_MAX_UNACKED_TICKS_PER_SYMBOL;
     this.makeEventId = options.eventIdFactory ?? (() => crypto.randomUUID());
     if (!Number.isSafeInteger(this.maxUnacked) || this.maxUnacked < 1) {
