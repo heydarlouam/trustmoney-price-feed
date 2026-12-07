@@ -15,7 +15,7 @@ interface SymbolState {
   recoveryReason: string | null;
 }
 interface DeliveryAttachment {
-  engineProtocol: true;
+  engineProtocol: boolean;
   resumed: boolean;
   symbols: Partial<Record<PriceSymbol, SymbolState>>;
 }
@@ -70,7 +70,7 @@ export class TickDeliveryProtocol {
   publish(socket: DeliverySocket | null, symbol: PriceSymbol): void {
     if (!socket) return;
     const attachment = this.attachment(socket);
-    if (attachment.resumed) this.pumpSymbol(socket, attachment, symbol);
+    if (attachment.engineProtocol && attachment.resumed) this.pumpSymbol(socket, attachment, symbol);
   }
 
   requestResumeAfterUpstreamReconnect(socket: DeliverySocket): void {
@@ -246,7 +246,7 @@ export class TickDeliveryProtocol {
       const value = socket.deserializeAttachment() as Partial<DeliveryAttachment> | null;
       if (value && value.engineProtocol === true && typeof value.resumed === "boolean" && value.symbols) return value as DeliveryAttachment;
     } catch { /* a new socket has no attachment */ }
-    return { engineProtocol: true, resumed: false, symbols: {} };
+    return { engineProtocol: false, resumed: false, symbols: {} };
   }
   private send(socket: DeliverySocket, message: object): boolean {
     try {
