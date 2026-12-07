@@ -37,9 +37,15 @@ const MAX_IN_FLIGHT_PER_SYMBOL = 128;
 export class TickDeliveryProtocol {
   private readonly journal: TickJournal;
   private readonly sendWindow: number;
-  constructor(journal: TickJournal, sendWindow = MAX_IN_FLIGHT_PER_SYMBOL) {
+  private readonly onRecoveryRequired?: (symbol: PriceSymbol, reason: string) => void;
+  constructor(
+    journal: TickJournal,
+    sendWindow = MAX_IN_FLIGHT_PER_SYMBOL,
+    onRecoveryRequired?: (symbol: PriceSymbol, reason: string) => void,
+  ) {
     this.journal = journal;
     this.sendWindow = sendWindow;
+    this.onRecoveryRequired = onRecoveryRequired;
     if (!Number.isSafeInteger(sendWindow) || sendWindow < 1) {
       throw new Error("tick_send_window_must_be_positive_integer");
     }
@@ -155,15 +161,11 @@ export class TickDeliveryProtocol {
       this.pumpSymbol(socket, attachment, message.symbol);
     } catch (error) {
       const code = error instanceof TickJournalError ? error.code : "ack_failed";
-      if (code.startsWith("acknowledged_event_")) {
-        state.recoveryRequired = true;
-        socket.serializeAttachment(attachment);
-        this.send(socket, {
-          type: "recovery_required", protocolVersion: TICK_PROTOCOL_VERSION,
-          symbol: message.symbol, reason: code,
-          highWatermark: this.journal.getLatestSequence(message.symbol),
-        });
-      } else this.protocolError(socket, code);
+      if (code === "ack_non_contiguous" || code === "invalid_ack") {
+        this.protocolError(socket, code);
+      } else {
+        this.requireRecovery(socket, attachment, message.symbol, code);
+      }
     }
   }
 
@@ -228,16 +230,19 @@ export class TickDeliveryProtocol {
   }
 
   private requireRecovery(socket: DeliverySocket, attachment: DeliveryAttachment, symbol: PriceSymbol, reason: string): void {
-    try { this.journal.markRecoveryRequired(symbol, reason); } catch { /* fail closed in socket attachment */ }
+    try { this.journal.markRecoveryRequired(symbol, reason); } catch { /* local callback and socket attachment still fail closed */ }
+    try { this.onRecoveryRequired?.(symbol, reason); } catch { /* callback must not interrupt delivery shutdown */ }
     const state = attachment.symbols[symbol];
     if (state) {
       state.recoveryRequired = true;
       state.recoveryAfterReplay = false;
     }
-    socket.serializeAttachment(attachment);
+    try { socket.serializeAttachment(attachment); } catch { /* reconnect will reconcile the durable Engine cursor */ }
+    let highWatermark = 0;
+    try { highWatermark = this.journal.getLatestSequence(symbol); } catch { /* storage is unavailable */ }
     this.send(socket, {
       type: "recovery_required", protocolVersion: TICK_PROTOCOL_VERSION,
-      symbol, reason, highWatermark: this.journal.getLatestSequence(symbol),
+      symbol, reason, highWatermark,
     });
   }
 
