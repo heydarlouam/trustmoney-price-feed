@@ -68,6 +68,16 @@ export class TickDeliveryProtocol {
     if (attachment.resumed) this.pumpSymbol(socket, attachment, symbol);
   }
 
+  requestResumeAfterUpstreamReconnect(socket: DeliverySocket): void {
+    if (!this.isEngineSocket(socket)) return;
+    socket.serializeAttachment({ engineProtocol: true, resumed: false, symbols: {} } satisfies DeliveryAttachment);
+    this.send(socket, {
+      type: "resume_required",
+      protocolVersion: TICK_PROTOCOL_VERSION,
+      reason: "upstream_session_reconnected",
+    });
+  }
+
   private resume(socket: DeliverySocket, message: ResumeMessage): void {
     if (this.attachment(socket).resumed) return this.protocolError(socket, "resume_already_received");
     if (!message.cursors || typeof message.cursors !== "object") return this.protocolError(socket, "invalid_resume_cursors");
