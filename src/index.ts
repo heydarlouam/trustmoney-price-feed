@@ -26,15 +26,6 @@ const SWEEP_INTERVAL_MS = 15 * 1000;
 const BIQUOTE_API = "https://biquote.io/api";
 const ENGINE_TOKEN_MIN_LENGTH = 32;
 
-function constantTimeEqual(left: string, right: string): boolean {
-  if (left.length !== right.length) return false;
-  let difference = 0;
-  for (let index = 0; index < left.length; index++) {
-    difference |= left.charCodeAt(index) ^ right.charCodeAt(index);
-  }
-  return difference === 0;
-}
-
 type MarketState = "open" | "closed" | "unknown";
 interface MarketStateRecord {
   marketState: MarketState;
@@ -84,9 +75,6 @@ export class PriceHub extends DurableObject<Env> {
   private lastPersistAt = 0;
 
   private testToken: string | undefined;
-  private priceFeedToken: string | undefined;
-  private readonly tickJournal: TickJournal;
-  private readonly tickDelivery: TickDeliveryProtocol;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -119,7 +107,7 @@ export class PriceHub extends DurableObject<Env> {
     const url = new URL(request.url);
 
     if (url.pathname === "/ws") {
-      if (!this.priceFeedToken) {
+      if (!this.priceFeedToken || this.priceFeedToken.length < ENGINE_TOKEN_MIN_LENGTH) {
         return new Response("Price feed authentication is not configured", { status: 503 });
       }
       const authorization = request.headers.get("authorization") ?? "";
@@ -429,8 +417,13 @@ export class PriceHub extends DurableObject<Env> {
     );
 
     try {
+      const previousEpoch = this.tickJournal.getCurrentStreamEpoch();
       this.tickJournal.beginUpstreamSession();
       this.loadRecoveryCache();
+      const consumer = this.getConsumerSocket();
+      if (previousEpoch > 0 && consumer && this.tickDelivery.isEngineSocket(consumer)) {
+        this.tickDelivery.requestResumeAfterUpstreamReconnect(consumer);
+      }
     } catch {
       this.setFeedStatus("error");
       socket.close(1011, "Tick journal unavailable");
@@ -773,6 +766,10 @@ export class PriceHub extends DurableObject<Env> {
       parsed = JSON.parse(raw);
     } catch {
       socket.close(1003, "Invalid JSON protocol message");
+      return;
+    }
+    if (!this.tickDelivery.isEngineSocket(socket)) {
+      socket.close(1008, "Engine protocol required");
       return;
     }
     this.consumerSocket = socket;
