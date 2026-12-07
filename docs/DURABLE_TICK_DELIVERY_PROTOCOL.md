@@ -152,8 +152,8 @@ BiQuote→Worker interruption is different. The Worker cannot reconstruct source
 
 ## Verification status
 
-- PR #4 verified code head at this checkpoint: `2579728109eaa73dabaa3f0aea3b66cceb140a01`.
-- GitHub Actions PR run [47738628475](https://github.com/heydarlouam/trustmoney-price-feed/actions/runs/47738628475) passed 39 tests, TypeScript checks, and `wrangler deploy --dry-run`.
+- PR #4 code head: `2579728109eaa73dabaa3f0aea3b66cceb140a01`; final documentation head: `6802f28b1ff6197d6ee7efbb569db4fcc8cd34d8`.
+- GitHub Actions PR run [47738628475](https://github.com/heydarlouam/trustmoney-price-feed/actions/runs/47738628475) and final-head run [47738733328](https://github.com/heydarlouam/trustmoney-price-feed/actions/runs/47738733328) passed 39 tests, TypeScript checks, and `wrangler deploy --dry-run`.
 - The 39 tests use Node's SQLite implementation with the same SQL schema and transaction semantics. This is not a substitute for live Durable Object acceptance.
 - No Cloudflare deployment, production secret change, or live Worker configuration change was made.
 - Engine protocol-v1 client support and live replay/ACK/disconnect acceptance remain pending.
