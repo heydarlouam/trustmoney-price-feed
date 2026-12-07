@@ -1,4 +1,4 @@
-import { PRICE_SYMBOLS, TICK_PROTOCOL_VERSION, TickJournal, TickJournalError, type EngineCursor, type PriceSymbol } from "./tick_journal.ts";
+import { PRICE_SYMBOLS, TICK_PROTOCOL_VERSION, TickJournal, TickJournalError, type EngineCursor, type PriceSymbol } from "./tick_journal";
 
 export interface DeliverySocket {
   send(data: string): void;
@@ -159,8 +159,12 @@ export class TickDeliveryProtocol {
         if (events.length !== expected) return this.requireRecovery(socket, attachment, symbol, "worker_retention_gap");
         for (const event of events) {
           if (event.sequence !== state.sentSequence + 1) return this.requireRecovery(socket, attachment, symbol, "worker_retention_gap");
-          socket.send(JSON.stringify(event));
+          if (!this.send(socket, event)) {
+            socket.serializeAttachment(attachment);
+            return;
+          }
           state.sentSequence = event.sequence;
+          socket.serializeAttachment(attachment);
         }
       }
       const latestCursor = this.journal.getCursor(symbol);
@@ -218,8 +222,13 @@ export class TickDeliveryProtocol {
     } catch { /* a new socket has no attachment */ }
     return { resumed: false, symbols: {} };
   }
-  private send(socket: DeliverySocket, message: Record<string, unknown>): void {
-    socket.send(JSON.stringify(message));
+  private send(socket: DeliverySocket, message: object): boolean {
+    try {
+      socket.send(JSON.stringify(message));
+      return true;
+    } catch {
+      return false;
+    }
   }
   private protocolError(socket: DeliverySocket, code: string): void {
     this.send(socket, { type: "protocol_error", protocolVersion: TICK_PROTOCOL_VERSION, code });
