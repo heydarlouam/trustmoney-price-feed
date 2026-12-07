@@ -364,10 +364,19 @@ export class PriceHub extends DurableObject<Env> {
     } else if (data instanceof ArrayBuffer) {
       message = new TextDecoder().decode(data);
     } else {
+      this.markAllSymbolsRecovery("invalid_signalr_frame");
+      this.setFeedStatus("error");
+      this.upstreamSocket?.close(1011, "Invalid SignalR frame payload");
       return;
     }
 
     this.upstreamBuffer += message;
+    if (this.upstreamBuffer.length > 1_048_576) {
+      this.markAllSymbolsRecovery("signalr_frame_too_large");
+      this.setFeedStatus("error");
+      this.upstreamSocket?.close(1009, "SignalR frame too large");
+      return;
+    }
 
     const frames = this.upstreamBuffer.split(
       SIGNALR_SEPARATOR,
@@ -383,7 +392,10 @@ export class PriceHub extends DurableObject<Env> {
       try {
         packet = JSON.parse(frame);
       } catch {
-        continue;
+        this.markAllSymbolsRecovery("invalid_signalr_frame");
+        this.setFeedStatus("error");
+        this.upstreamSocket?.close(1011, "Invalid SignalR JSON frame");
+        return;
       }
 
       if (!this.handshakeComplete) {
@@ -421,6 +433,11 @@ export class PriceHub extends DurableObject<Env> {
 
         if (Array.isArray(args) && args.length > 0) {
           this.handleTick(args[0]);
+        } else {
+          this.markAllSymbolsRecovery("invalid_signalr_tick_frame");
+          this.setFeedStatus("error");
+          this.upstreamSocket?.close(1011, "Invalid SignalR Tick frame");
+          return;
         }
       }
     }
@@ -473,11 +490,22 @@ export class PriceHub extends DurableObject<Env> {
   }
 
   private handleTick(raw: unknown): void {
-    if (!raw || typeof raw !== "object") return;
+    if (!raw || typeof raw !== "object") {
+      this.markAllSymbolsRecovery("invalid_upstream_tick_payload");
+      this.setFeedStatus("error");
+      this.upstreamSocket?.close(1011, "Invalid upstream Tick payload");
+      return;
+    }
 
     const tick = raw as Record<string, unknown>;
     const symbol = tick.symbol;
-    if (typeof symbol !== "string" || !SYMBOLS.includes(symbol as PriceSymbol)) return;
+    if (typeof symbol !== "string") {
+      this.markAllSymbolsRecovery("invalid_upstream_tick_symbol");
+      this.setFeedStatus("error");
+      this.upstreamSocket?.close(1011, "Invalid upstream Tick symbol");
+      return;
+    }
+    if (!SYMBOLS.includes(symbol as PriceSymbol)) return;
 
     // REST market state is authoritative. A SignalR Tick must never reopen a
     // symbol that BiQuote reports closed or whose state is still unknown.
@@ -493,7 +521,10 @@ export class PriceHub extends DurableObject<Env> {
       timestamp: tick.timestamp,
       receivedAt,
     });
-    if (!normalized) return;
+    if (!normalized) {
+      this.markSymbolRecovery(symbol as PriceSymbol, "invalid_upstream_tick_quote");
+      return;
+    }
     const { bid, ask, mid, timestamp } = normalized;
     const price: PriceTick = {
       type: "tick",
@@ -645,6 +676,36 @@ export class PriceHub extends DurableObject<Env> {
     if (!isHealthyFeedStatus(status)) this.broadcastRecoveryRequired();
   }
 
+
+  private markSymbolRecovery(symbol: PriceSymbol, reason: string): void {
+    try {
+      this.tickJournal.markRecoveryRequired(symbol, reason);
+    } catch {
+      // The local marker prevents any later Tick from being accepted.
+    }
+    this.localRecoveryRequired.set(symbol, reason);
+    this.broadcastRecoveryRequired(symbol, reason);
+  }
+
+  private markAllSymbolsRecovery(reason: string): void {
+    let marked = false;
+    try {
+      marked = this.tickJournal.markUpstreamDisconnected(reason);
+    } catch {
+      // Fall back to per-symbol markers and retain the in-memory guard.
+    }
+    for (const symbol of SYMBOLS) {
+      if (!marked) {
+        try {
+          this.tickJournal.markRecoveryRequired(symbol, reason);
+        } catch {
+          // The local marker remains fail-closed until storage recovers.
+        }
+      }
+      this.localRecoveryRequired.set(symbol, reason);
+    }
+    this.broadcastRecoveryRequired();
+  }
 
   private loadRecoveryCache(): void {
     const pending = new Map(this.localRecoveryRequired);
