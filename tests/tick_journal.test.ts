@@ -5,7 +5,9 @@ import { PRICE_SYMBOLS, TickJournal, TickJournalError, type TickJournalStorage, 
 
 class NodeSqlStorage implements TickJournalStorage {
   readonly sql: TickJournalStorage["sql"];
-  constructor(readonly db = new DatabaseSync(":memory:")) {
+  readonly db: DatabaseSync;
+  constructor(db = new DatabaseSync(":memory:")) {
+    this.db = db;
     this.sql = { exec: (query,...values) => {
       const stmt=this.db.prepare(query);
       if (/^\s*(SELECT|PRAGMA)/i.test(query)) return {toArray:()=>stmt.all(...(values as (string|number|null)[])) as Record<string,unknown>[]};
@@ -103,8 +105,13 @@ test("upstream disconnect and unclean restart remain recovery-required",()=>{
   try {
     a.journal.beginUpstreamSession(); a.journal.appendTick(tick());
     assert.equal(a.journal.markUpstreamDisconnected(),true);
-    for(const symbol of PRICE_SYMBOLS) assert.equal(a.journal.getCursor(symbol).recoveryRequired,true);
-    a.journal.beginUpstreamSession(); assert.equal(a.journal.appendTick(tick()).accepted,false);
+    assert.equal(a.journal.getCursor("XAUUSD").recoveryRequired,true);
+    for(const symbol of PRICE_SYMBOLS.filter(s => s !== "XAUUSD")) {
+      assert.equal(a.journal.getCursor(symbol).recoveryRequired,false);
+    }
+    a.journal.beginUpstreamSession();
+    assert.equal(a.journal.appendTick(tick()).accepted,false);
+    assert.equal(a.journal.appendTick(tick("BTCUSD")).accepted,true);
   } finally { a.storage.close(); }
   const b=setup();
   try {
