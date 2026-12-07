@@ -35,6 +35,19 @@ const tick=(symbol:typeof PRICE_SYMBOLS[number]="XAUUSD")=>({
 });
 const resume=()=>({type:"resume",protocolVersion:1,cursors:Object.fromEntries(PRICE_SYMBOLS.map(s=>[s,{sequence:0,streamEpoch:0}]))});
 
+test("unmarked sockets are never treated as authenticated Engine consumers",()=>{
+  const storage=new SqliteStorage();
+  try {
+    const journal=new TickJournal(storage);
+    const protocol=new TickDeliveryProtocol(journal);
+    const socket=new FakeSocket();
+    assert.equal(protocol.isEngineSocket(socket),false);
+    assert.equal(protocol.isResumedSocket(socket),false);
+    protocol.publish(socket,"XAUUSD");
+    assert.equal(socket.messages.length,0);
+  } finally { storage.close(); }
+});
+
 test("replays through a fixed high-watermark before newer live Ticks",()=>{
   const storage=new SqliteStorage();
   try {
