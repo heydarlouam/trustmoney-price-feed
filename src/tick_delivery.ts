@@ -173,17 +173,20 @@ export class TickDeliveryProtocol {
       if (!state.replaying && !state.replayCompleteSent &&
           latestCursor.ackedSequence >= state.highWatermark &&
           state.sentSequence >= state.highWatermark) {
-        state.replayCompleteSent = true;
         const recoveryAfterReplay = state.recoveryAfterReplay;
-        state.recoveryAfterReplay = false;
-        if (recoveryAfterReplay) state.recoveryRequired = true;
-        socket.serializeAttachment(attachment);
-        this.send(socket, {
+        if (!this.send(socket, {
           type: "replay_complete", protocolVersion: TICK_PROTOCOL_VERSION,
           symbol, highWatermark: state.highWatermark,
           streamEpoch: this.journal.getCurrentStreamEpoch(),
           recoveryRequired: recoveryAfterReplay,
-        });
+        })) {
+          socket.serializeAttachment(attachment);
+          return;
+        }
+        state.replayCompleteSent = true;
+        state.recoveryAfterReplay = false;
+        if (recoveryAfterReplay) state.recoveryRequired = true;
+        socket.serializeAttachment(attachment);
         if (recoveryAfterReplay) {
           this.send(socket, {
             type: "recovery_required", protocolVersion: TICK_PROTOCOL_VERSION,
