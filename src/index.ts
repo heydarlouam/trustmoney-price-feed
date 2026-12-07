@@ -114,10 +114,7 @@ export class PriceHub extends DurableObject<Env> {
       if (!hasConfiguredEngineToken(this.priceFeedToken)) {
         return new Response("Price feed authentication is not configured", { status: 503 });
       }
-      const authorization = request.headers.get("authorization") ?? "";
-      const providedToken = authorization.startsWith("Bearer ")
-        ? authorization.slice("Bearer ".length)
-        : "";
+      const authorization = request.headers.get("authorization");
       if (!verifyEngineBearerToken(authorization, this.priceFeedToken)) {
         return new Response("Unauthorized", { status: 401 });
       }
@@ -838,6 +835,15 @@ export class PriceHub extends DurableObject<Env> {
       this.consumerSocket = socket;
       this.tickDelivery.handleMessage(socket as unknown as DeliverySocket, parsed);
     } catch {
+      for (const symbol of SYMBOLS) {
+        this.localRecoveryRequired.set(symbol, "tick_journal_state_unavailable");
+      }
+      try {
+        this.persistLocalRecoveryRequired();
+      } catch {
+        // Keep the in-memory fail-closed markers until durable storage recovers.
+      }
+      this.broadcastRecoveryRequired();
       socket.close(1011, "Tick journal unavailable");
     }
   }
