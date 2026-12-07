@@ -165,6 +165,20 @@ test("upstream disconnect and unclean restart remain recovery-required",()=>{
   } finally { b.storage.close(); }
 });
 
+test("event ID generation failure marks the symbol recovery-required",()=>{
+  const storage=new NodeSqlStorage();
+  try {
+    const journal=new TickJournal(storage,{eventIdFactory:()=>{throw new Error("uuid_unavailable");}});
+    journal.beginUpstreamSession();
+    const result=journal.appendTick(tick());
+    assert.equal(result.accepted,false);
+    if(result.accepted)return;
+    assert.equal(result.reason,"durable_tick_append_failed");
+    assert.equal(journal.getCursor("XAUUSD").recoveryRequired,true);
+    assert.equal(journal.getUnackedCount("XAUUSD"),0);
+  } finally { storage.close(); }
+});
+
 test("durable append failure marks the symbol recovery-required",()=>{
   const base=new NodeSqlStorage(); const initial=new TickJournal(base); initial.beginUpstreamSession();
   let fail=true;
