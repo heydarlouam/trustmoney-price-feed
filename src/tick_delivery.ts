@@ -238,7 +238,7 @@ export class TickDeliveryProtocol {
       const value = socket.deserializeAttachment() as Partial<DeliveryAttachment> | null;
       if (value && value.engineProtocol === true && typeof value.resumed === "boolean" && value.symbols) return value as DeliveryAttachment;
     } catch { /* a new socket has no attachment */ }
-    return { resumed: false, symbols: {} };
+    return { engineProtocol: true, resumed: false, symbols: {} };
   }
   private send(socket: DeliverySocket, message: object): boolean {
     try {
