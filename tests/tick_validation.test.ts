@@ -33,7 +33,7 @@ test("replaces invalid or timezone-free source timestamp with Worker receive tim
 });
 
 test("rejects non-finite, non-positive, or crossed bid ask values",()=>{
-  for(const [bid,ask] of [[0,1],[-1,1],[Number.NaN,1],[1,Number.POSITIVE_INFINITY],[2,1]]){
+  for(const [bid,ask] of [[0,1],[-1,1],[Number.NaN,1],[1,Number.POSITIVE_INFINITY],[2,1],[true,1],[1,false],["",1]]){
     assert.equal(normalizeTickFields({
       bid,ask,mid:1.5,timestamp:"2026-12-07T00:00:00.000Z",receivedAt,
     }),null);
