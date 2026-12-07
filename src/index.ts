@@ -488,10 +488,13 @@ export class PriceHub extends DurableObject<Env> {
     if (!result.accepted) {
       // Latest price remains valuation context only. It is not broadcast as
       // an executable Tick and cannot clear the durable recovery marker.
+      const alreadyRecoveryRequired = this.localRecoveryRequired.has(symbol);
       this.localRecoveryRequired.set(symbol, result.reason);
       this.latestPrices[symbol] = price;
       this.persistPricesIfDue();
-      this.broadcastRecoveryRequired(symbol, result.reason);
+      if (!alreadyRecoveryRequired) {
+        this.broadcastRecoveryRequired(symbol, result.reason);
+      }
       return;
     }
 
@@ -569,7 +572,10 @@ export class PriceHub extends DurableObject<Env> {
     this.feedStatus = status;
     if (!isHealthyFeedStatus(status)) {
       try {
-        this.tickJournal.markUpstreamDisconnected();
+        const recoveryReason = status === "connecting"
+          ? "worker_restart_during_active_feed"
+          : "upstream_feed_disconnected";
+        this.tickJournal.markUpstreamDisconnected(recoveryReason);
         this.loadRecoveryCache();
       } catch {
         for (const symbol of SYMBOLS) {

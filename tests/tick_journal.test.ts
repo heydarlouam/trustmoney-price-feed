@@ -159,8 +159,10 @@ test("upstream disconnect and unclean restart remain recovery-required",()=>{
     b.journal.beginUpstreamSession(); b.journal.appendTick(tick());
     const restarted=new TickJournal(b.storage,{eventIdFactory:()=>"restart"});
     restarted.beginUpstreamSession();
-    assert.equal(restarted.getCursor("XAUUSD").recoveryRequired,true);
-    assert.equal(restarted.getCursor("XAUUSD").recoveryReason,"worker_restart_during_active_feed");
+    for (const symbol of PRICE_SYMBOLS) {
+      assert.equal(restarted.getCursor(symbol).recoveryRequired,true);
+      assert.equal(restarted.getCursor(symbol).recoveryReason,"worker_restart_during_active_feed");
+    }
   } finally { b.storage.close(); }
 });
 
