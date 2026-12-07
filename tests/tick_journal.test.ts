@@ -110,6 +110,20 @@ test("resume reconciles a lost ACK using Engine durable cursor",()=>{
   } finally { storage.close(); }
 });
 
+test("newly detected retention gap overrides an earlier replayable recovery reason",()=>{
+  const {journal,storage}=setup();
+  try {
+    journal.beginUpstreamSession();
+    journal.appendTick(tick());
+    journal.appendTick(tick());
+    journal.markRecoveryRequired("XAUUSD","upstream_feed_disconnected");
+    storage.sql.exec("DELETE FROM tick_events WHERE symbol=? AND sequence=?","XAUUSD",1);
+    const state=journal.reconcileResume("XAUUSD",{sequence:0,streamEpoch:0});
+    assert.equal(state.recoveryRequired,true);
+    assert.equal(state.recoveryReason,"worker_retention_gap");
+  } finally { storage.close(); }
+});
+
 test("resume detects cursor rollback and retained sequence gaps",()=>{
   const a=setup();
   try {
