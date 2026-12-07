@@ -3,8 +3,10 @@ name: Worker CI
 on:
   push:
     branches:
-      - "**"
+      - main
   pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
@@ -26,3 +28,5 @@ jobs:
         run: npm test
       - name: Run TypeScript checks
         run: npm run typecheck
+      - name: Validate Cloudflare Worker bundle
+        run: npx wrangler deploy --dry-run

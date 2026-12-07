@@ -1,5 +1,15 @@
 import { DurableObject } from "cloudflare:workers";
+import { TickDeliveryProtocol, type DeliverySocket } from "./tick_delivery.ts";
+import { hasConfiguredEngineToken, verifyEngineBearerToken } from "./auth.ts";
+import {
+  DEFAULT_MAX_UNACKED_TICKS_PER_SYMBOL,
+  PRICE_SYMBOLS,
+  TickJournal,
+  type PriceSymbol,
+  type TickJournalStorage,
+} from "./tick_journal.ts";
 import { parseBiQuoteMarketState } from "./market_state";
+import { normalizeTickFields } from "./tick_validation.ts";
 import {
   canAcceptLiveTick,
   effectiveMarketState,
@@ -8,15 +18,7 @@ import {
   type FeedStatus,
 } from "./feed_status";
 
-const SYMBOLS = [
-  "XAUUSD",
-  "XAGUSD",
-  "BTCUSD",
-  "ETHUSD",
-  "UKOIL",
-  "USOIL",
-  "US30",
-] as const;
+const SYMBOLS = PRICE_SYMBOLS;
 
 const BIQUOTE_HUB = "wss://biquote.io/hubs/tick";
 const SIGNALR_SEPARATOR = "\x1e";
@@ -24,7 +26,6 @@ const SIGNALR_SEPARATOR = "\x1e";
 // The alarm is a watchdog, reconnect trigger and authoritative market-state poll.
 const SWEEP_INTERVAL_MS = 15 * 1000;
 const BIQUOTE_API = "https://biquote.io/api";
-
 type MarketState = "open" | "closed" | "unknown";
 interface MarketStateRecord {
   marketState: MarketState;
@@ -35,6 +36,8 @@ interface MarketStateRecord {
 interface Env {
   PRICE_HUB: DurableObjectNamespace<PriceHub>;
   TEST_TOKEN?: string;
+  PRICE_FEED_TOKEN?: string;
+  MAX_UNACKED_TICKS_PER_SYMBOL?: string;
 }
 
 interface PriceTick {
@@ -52,6 +55,11 @@ interface PriceTick {
 export class PriceHub extends DurableObject<Env> {
   private latestPrices: Record<string, PriceTick> = {};
   private marketStates: Record<string, MarketStateRecord> = {};
+  private readonly tickJournal: TickJournal;
+  private readonly tickDelivery: TickDeliveryProtocol;
+  private readonly priceFeedToken: string | undefined;
+  private consumerSocket: WebSocket | null = null;
+  private readonly localRecoveryRequired = new Map<string, string>();
 
   private upstreamSocket: WebSocket | null = null;
   private upstreamBuffer = "";
@@ -72,6 +80,20 @@ export class PriceHub extends DurableObject<Env> {
     super(ctx, env);
 
     this.testToken = env.TEST_TOKEN;
+    this.priceFeedToken = env.PRICE_FEED_TOKEN;
+    const configuredRetention = env.MAX_UNACKED_TICKS_PER_SYMBOL
+      ? Number(env.MAX_UNACKED_TICKS_PER_SYMBOL)
+      : DEFAULT_MAX_UNACKED_TICKS_PER_SYMBOL;
+    this.tickJournal = new TickJournal(
+      ctx.storage as unknown as TickJournalStorage,
+      { maxUnackedTicksPerSymbol: configuredRetention },
+    );
+    this.tickDelivery = new TickDeliveryProtocol(
+      this.tickJournal,
+      undefined,
+      (symbol, reason) => this.localRecoveryRequired.set(symbol, reason),
+    );
+    this.loadRecoveryCache();
 
     ctx.blockConcurrencyWhile(async () => {
       this.latestPrices =
@@ -87,6 +109,16 @@ export class PriceHub extends DurableObject<Env> {
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+
+    if (url.pathname === "/ws") {
+      if (!hasConfiguredEngineToken(this.priceFeedToken)) {
+        return new Response("Price feed authentication is not configured", { status: 503 });
+      }
+      const authorization = request.headers.get("authorization");
+      if (!verifyEngineBearerToken(authorization, this.priceFeedToken)) {
+        return new Response("Unauthorized", { status: 401 });
+      }
+    }
 
     this.ensureFeedConnected();
 
@@ -142,14 +174,43 @@ export class PriceHub extends DurableObject<Env> {
 
     // Health endpoint
     if (url.pathname === "/health") {
+      const engineSocket = this.getConsumerSocket();
+      const recoveryRequiredSymbols = {
+        ...this.tickJournal.getRecoveryRequiredSymbols(),
+        ...Object.fromEntries(this.localRecoveryRequired),
+      };
+      const tickJournal = Object.fromEntries(
+        SYMBOLS.map((symbol) => {
+          const cursor = this.tickJournal.getCursor(symbol);
+          return [symbol, {
+            latestSequence: cursor.nextSequence - 1,
+            acknowledgedSequence: cursor.ackedSequence,
+            unacknowledgedEvents: this.tickJournal.getUnackedCount(symbol),
+            recoveryRequired: cursor.recoveryRequired,
+            recoveryReason: cursor.recoveryReason,
+          }];
+        }),
+      );
       return Response.json({
-        status: "ok",
+        status: Object.keys(recoveryRequiredSymbols).length > 0 ||
+          !isHealthyFeedStatus(this.feedStatus) || !hasConfiguredEngineToken(this.priceFeedToken)
+          ? "degraded" : "ok",
         service: "trustmoney-price-hub",
         provider: "BiQuote",
         feed: this.feedStatus,
         clients: this.ctx.getWebSockets().length,
+        engine: {
+          connected: engineSocket !== null,
+          resumed: engineSocket
+            ? this.tickDelivery.isResumedSocket(engineSocket as unknown as DeliverySocket)
+            : false,
+        },
         symbols: Object.keys(this.latestPrices).length,
         lastTickAt: this.lastTickAt,
+        streamEpoch: this.tickJournal.getCurrentStreamEpoch(),
+        tickJournal,
+        engineAuthConfigured: hasConfiguredEngineToken(this.priceFeedToken),
+        recoveryRequiredSymbols,
         marketStates: Object.fromEntries(
           SYMBOLS.map((s) => [
             s,
@@ -174,6 +235,14 @@ export class PriceHub extends DurableObject<Env> {
         });
       }
 
+      for (const existing of this.ctx.getWebSockets()) {
+        try {
+          existing.close(4001, "Superseded by a new Engine connection");
+        } catch {
+          // A stale socket may already be closed.
+        }
+      }
+
       const pair = new WebSocketPair();
       const client = pair[0];
       const server = pair[1];
@@ -182,14 +251,18 @@ export class PriceHub extends DurableObject<Env> {
       await this.refreshMarketStates();
 
       this.ctx.acceptWebSocket(server);
+      this.consumerSocket = server;
+      this.tickDelivery.initializeSocket(server as unknown as DeliverySocket);
 
       server.send(
         JSON.stringify({
           type: "connected",
+          protocolVersion: 1,
           service: "trustmoney-price-hub",
           provider: "BiQuote",
           feed: this.feedStatus,
           prices: this.latestPrices,
+          recoveryRequiredSymbols: Object.fromEntries(this.localRecoveryRequired),
           marketStates: Object.fromEntries(
             SYMBOLS.map((symbol) => [
               symbol,
@@ -291,10 +364,19 @@ export class PriceHub extends DurableObject<Env> {
     } else if (data instanceof ArrayBuffer) {
       message = new TextDecoder().decode(data);
     } else {
+      this.markAllSymbolsRecovery("invalid_signalr_frame");
+      this.setFeedStatus("error");
+      this.upstreamSocket?.close(1011, "Invalid SignalR frame payload");
       return;
     }
 
     this.upstreamBuffer += message;
+    if (this.upstreamBuffer.length > 1_048_576) {
+      this.markAllSymbolsRecovery("signalr_frame_too_large");
+      this.setFeedStatus("error");
+      this.upstreamSocket?.close(1009, "SignalR frame too large");
+      return;
+    }
 
     const frames = this.upstreamBuffer.split(
       SIGNALR_SEPARATOR,
@@ -310,7 +392,10 @@ export class PriceHub extends DurableObject<Env> {
       try {
         packet = JSON.parse(frame);
       } catch {
-        continue;
+        this.markAllSymbolsRecovery("invalid_signalr_frame");
+        this.setFeedStatus("error");
+        this.upstreamSocket?.close(1011, "Invalid SignalR JSON frame");
+        return;
       }
 
       if (!this.handshakeComplete) {
@@ -348,6 +433,11 @@ export class PriceHub extends DurableObject<Env> {
 
         if (Array.isArray(args) && args.length > 0) {
           this.handleTick(args[0]);
+        } else {
+          this.markAllSymbolsRecovery("invalid_signalr_tick_frame");
+          this.setFeedStatus("error");
+          this.upstreamSocket?.close(1011, "Invalid SignalR Tick frame");
+          return;
         }
       }
     }
@@ -372,7 +462,24 @@ export class PriceHub extends DurableObject<Env> {
       }) + SIGNALR_SEPARATOR,
     );
 
+    try {
+      const previousEpoch = this.tickJournal.getCurrentStreamEpoch();
+      this.tickJournal.beginUpstreamSession();
+      this.loadRecoveryCache();
+      const engineSocket = this.getConsumerSocket();
+      if (previousEpoch > 0 && engineSocket) {
+        this.tickDelivery.requestResumeAfterUpstreamReconnect(
+          engineSocket as unknown as DeliverySocket,
+        );
+      }
+    } catch {
+      this.setFeedStatus("error");
+      socket.close(1011, "Tick journal unavailable");
+      return;
+    }
+
     this.setFeedStatus("subscribed");
+    this.broadcastRecoveryRequired();
     // Revalidate all symbols immediately after subscription so clients do not
     // wait for the next watchdog alarm after a reconnect.
     void this.refreshMarketStates();
@@ -383,62 +490,99 @@ export class PriceHub extends DurableObject<Env> {
   }
 
   private handleTick(raw: unknown): void {
-    if (!raw || typeof raw !== "object") return;
-
-    const tick = raw as Record<string, unknown>;
-
-    const symbol = tick.symbol;
-    const bid = Number(tick.bid);
-    const ask = Number(tick.ask);
-
-    if (
-      typeof symbol !== "string" ||
-      !SYMBOLS.includes(
-        symbol as (typeof SYMBOLS)[number],
-      ) ||
-      !Number.isFinite(bid) ||
-      !Number.isFinite(ask) ||
-      bid <= 0 ||
-      ask < bid
-    ) {
+    if (!raw || typeof raw !== "object") {
+      this.markAllSymbolsRecovery("invalid_upstream_tick_payload");
+      this.setFeedStatus("error");
+      this.upstreamSocket?.close(1011, "Invalid upstream Tick payload");
       return;
     }
 
-    // REST market state is authoritative. A SignalR tick must never reopen a
+    const tick = raw as Record<string, unknown>;
+    const symbol = tick.symbol;
+    if (typeof symbol !== "string") {
+      this.markAllSymbolsRecovery("invalid_upstream_tick_symbol");
+      this.setFeedStatus("error");
+      this.upstreamSocket?.close(1011, "Invalid upstream Tick symbol");
+      return;
+    }
+    if (!SYMBOLS.includes(symbol as PriceSymbol)) return;
+
+    // REST market state is authoritative. A SignalR Tick must never reopen a
     // symbol that BiQuote reports closed or whose state is still unknown.
-    if (
-      !canAcceptLiveTick(
-        this.feedStatus,
-        this.marketStates[symbol]?.marketState,
-      )
-    ) {
+    if (!canAcceptLiveTick(this.feedStatus, this.marketStates[symbol]?.marketState)) {
       return;
     }
 
     const receivedAt = new Date().toISOString();
-
+    const normalized = normalizeTickFields({
+      bid: tick.bid,
+      ask: tick.ask,
+      mid: tick.mid,
+      timestamp: tick.timestamp,
+      receivedAt,
+    });
+    if (!normalized) {
+      this.markSymbolRecovery(symbol as PriceSymbol, "invalid_upstream_tick_quote");
+      return;
+    }
+    const { bid, ask, mid, timestamp } = normalized;
     const price: PriceTick = {
       type: "tick",
       symbol,
       bid,
       ask,
-      mid: Number.isFinite(Number(tick.mid))
-        ? Number(tick.mid)
-        : (bid + ask) / 2,
-      timestamp:
-        typeof tick.timestamp === "string"
-          ? tick.timestamp
-          : receivedAt,
+      mid,
+      timestamp,
       receivedAt,
       source: "BiQuote",
+      marketState: "unknown",
     };
+
+    this.lastTickAt = receivedAt;
+    this.setFeedStatus("live");
+
+    const localRecoveryReason = this.localRecoveryRequired.get(symbol);
+    if (localRecoveryReason) {
+      // A transient journal failure must not silently clear the in-memory
+      // fail-closed marker if SQLite becomes writable again.
+      try {
+        this.tickJournal.markRecoveryRequired(symbol as PriceSymbol, localRecoveryReason);
+      } catch {
+        // Keep the in-memory guard until durable state can be restored.
+      }
+      this.latestPrices[symbol] = price;
+      this.persistPricesIfDue();
+      return;
+    }
+
+    const result = this.tickJournal.appendTick({
+      symbol: symbol as PriceSymbol,
+      bid,
+      ask,
+      mid,
+      timestamp: price.timestamp,
+      receivedAt,
+      source: "BiQuote",
+      marketState: "open",
+    });
+
+    if (!result.accepted) {
+      // Latest price remains valuation context only. It is not broadcast as
+      // an executable Tick and cannot clear the durable recovery marker.
+      const alreadyRecoveryRequired = this.localRecoveryRequired.has(symbol);
+      this.localRecoveryRequired.set(symbol, result.reason);
+      this.latestPrices[symbol] = price;
+      this.persistPricesIfDue();
+      if (!alreadyRecoveryRequired) {
+        this.broadcastRecoveryRequired(symbol, result.reason);
+      }
+      return;
+    }
 
     price.marketState = "open";
     this.latestPrices[symbol] = price;
-    this.lastTickAt = receivedAt;
-    this.setFeedStatus("live");
-    this.broadcast(price);
     this.persistPricesIfDue();
+    this.tickDelivery.publish(this.getConsumerSocket(), symbol as PriceSymbol);
   }
 
   // BiQuote REST marketState is authoritative only while SignalR is healthy.
@@ -508,6 +652,17 @@ export class PriceHub extends DurableObject<Env> {
     if (this.feedStatus === status) return;
     this.feedStatus = status;
     if (!isHealthyFeedStatus(status)) {
+      try {
+        const recoveryReason = status === "connecting"
+          ? "worker_restart_during_active_feed"
+          : "upstream_feed_disconnected";
+        this.tickJournal.markUpstreamDisconnected(recoveryReason);
+        this.loadRecoveryCache();
+      } catch {
+        for (const symbol of SYMBOLS) {
+          this.localRecoveryRequired.set(symbol, "tick_journal_state_unavailable");
+        }
+      }
       const checkedAt = new Date().toISOString();
       for (const symbol of SYMBOLS) {
         this.marketStates[symbol] = {
@@ -518,6 +673,97 @@ export class PriceHub extends DurableObject<Env> {
       }
     }
     this.broadcast(feedStatusMessage(status, new Date().toISOString()));
+    if (!isHealthyFeedStatus(status)) this.broadcastRecoveryRequired();
+  }
+
+
+  private markSymbolRecovery(symbol: PriceSymbol, reason: string): void {
+    try {
+      this.tickJournal.markRecoveryRequired(symbol, reason);
+    } catch {
+      // The local marker prevents any later Tick from being accepted.
+    }
+    this.localRecoveryRequired.set(symbol, reason);
+    this.broadcastRecoveryRequired(symbol, reason);
+  }
+
+  private markAllSymbolsRecovery(reason: string): void {
+    let marked = false;
+    try {
+      marked = this.tickJournal.markUpstreamDisconnected(reason);
+    } catch {
+      // Fall back to per-symbol markers and retain the in-memory guard.
+    }
+    for (const symbol of SYMBOLS) {
+      if (!marked) {
+        try {
+          this.tickJournal.markRecoveryRequired(symbol, reason);
+        } catch {
+          // The local marker remains fail-closed until storage recovers.
+        }
+      }
+      this.localRecoveryRequired.set(symbol, reason);
+    }
+    this.broadcastRecoveryRequired();
+  }
+
+  private loadRecoveryCache(): void {
+    const pending = new Map(this.localRecoveryRequired);
+    const durable = this.tickJournal.getRecoveryRequiredSymbols();
+    this.localRecoveryRequired.clear();
+    for (const [symbol, reason] of Object.entries(durable)) {
+      this.localRecoveryRequired.set(symbol, reason);
+    }
+    for (const [symbol, reason] of pending) {
+      if (this.localRecoveryRequired.has(symbol)) continue;
+      try {
+        this.tickJournal.markRecoveryRequired(symbol as PriceSymbol, reason);
+        this.localRecoveryRequired.set(symbol, reason);
+      } catch {
+        this.localRecoveryRequired.set(symbol, reason);
+      }
+    }
+  }
+
+  private persistLocalRecoveryRequired(): void {
+    for (const [symbol, reason] of this.localRecoveryRequired) {
+      const cursor = this.tickJournal.getCursor(symbol as PriceSymbol);
+      if (!cursor.recoveryRequired) {
+        this.tickJournal.markRecoveryRequired(symbol as PriceSymbol, reason);
+      }
+    }
+  }
+
+  private broadcastRecoveryRequired(symbol?: string, reason?: string): void {
+    if (symbol && reason) {
+      this.localRecoveryRequired.set(symbol, reason);
+      this.broadcast({
+        type: "recovery_required",
+        protocolVersion: 1,
+        symbol,
+        reason,
+      });
+      return;
+    }
+    for (const [recoverySymbol, recoveryReason] of this.localRecoveryRequired) {
+      this.broadcast({
+        type: "recovery_required",
+        protocolVersion: 1,
+        symbol: recoverySymbol,
+        reason: recoveryReason,
+      });
+    }
+  }
+
+  private getConsumerSocket(): WebSocket | null {
+    if (this.consumerSocket?.readyState === WebSocket.OPEN) return this.consumerSocket;
+    const socket = this.ctx.getWebSockets().find(
+      (candidate) =>
+        candidate.readyState === WebSocket.OPEN &&
+        this.tickDelivery.isEngineSocket(candidate as unknown as DeliverySocket),
+    ) ?? null;
+    this.consumerSocket = socket;
+    return socket;
   }
 
   private broadcast(payload: object): void {
@@ -627,7 +873,40 @@ export class PriceHub extends DurableObject<Env> {
     socket: WebSocket,
     message: string | ArrayBuffer,
   ): Promise<void> {
-    // Downstream clients are receive-only.
+    const raw = typeof message === "string"
+      ? message
+      : new TextDecoder().decode(message);
+    if (raw.length > 16_384) {
+      socket.close(1009, "Protocol message too large");
+      return;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      socket.close(1003, "Invalid JSON protocol message");
+      return;
+    }
+    if (!this.tickDelivery.isEngineSocket(socket as unknown as DeliverySocket)) {
+      socket.close(1008, "Engine protocol required");
+      return;
+    }
+    try {
+      this.persistLocalRecoveryRequired();
+      this.consumerSocket = socket;
+      this.tickDelivery.handleMessage(socket as unknown as DeliverySocket, parsed);
+    } catch {
+      for (const symbol of SYMBOLS) {
+        this.localRecoveryRequired.set(symbol, "tick_journal_state_unavailable");
+      }
+      try {
+        this.persistLocalRecoveryRequired();
+      } catch {
+        // Keep the in-memory fail-closed markers until durable storage recovers.
+      }
+      this.broadcastRecoveryRequired();
+      socket.close(1011, "Tick journal unavailable");
+    }
   }
 
   async webSocketClose(
@@ -635,13 +914,14 @@ export class PriceHub extends DurableObject<Env> {
     code: number,
     reason: string,
   ): Promise<void> {
-    // Cloudflare handles closed client connections.
+    if (this.consumerSocket === socket) this.consumerSocket = null;
   }
 
   async webSocketError(
     socket: WebSocket,
     error: unknown,
   ): Promise<void> {
+    if (this.consumerSocket === socket) this.consumerSocket = null;
     try {
       socket.close(1011, "Client connection error");
     } catch {
