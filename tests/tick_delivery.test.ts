@@ -83,3 +83,26 @@ test("recovery-required symbol is isolated while healthy symbols complete resume
     assert.equal(socket.messages.some(m=>m.type==="tick_event"&&m.symbol==="XAUUSD"),false);
   } finally { storage.close(); }
 });
+
+
+test("upstream interruption replays accepted events before requiring recovery",()=>{
+  const storage=new SqliteStorage();
+  try {
+    let n=0; const journal=new TickJournal(storage,{eventIdFactory:()=>`evt-${++n}`});
+    journal.beginUpstreamSession();
+    const first=journal.appendTick(tick()),second=journal.appendTick(tick());
+    assert.equal(first.accepted,true); assert.equal(second.accepted,true);
+    if(!first.accepted||!second.accepted)return;
+    journal.markUpstreamDisconnected();
+    const protocol=new TickDeliveryProtocol(journal,8),socket=new FakeSocket();
+    protocol.initializeSocket(socket); protocol.handleMessage(socket,resume());
+    assert.deepEqual(socket.messages.filter(m=>m.type==="tick_event").map(m=>m.sequence),[1,2]);
+    assert.equal(socket.messages.some(m=>m.type==="recovery_required"&&m.symbol==="XAUUSD"),false);
+    protocol.handleMessage(socket,{type:"ack",protocolVersion:1,symbol:"XAUUSD",sequence:1,streamEpoch:1,eventId:first.event.eventId});
+    protocol.handleMessage(socket,{type:"ack",protocolVersion:1,symbol:"XAUUSD",sequence:2,streamEpoch:1,eventId:second.event.eventId});
+    const xau=socket.messages.filter(m=>m.symbol==="XAUUSD");
+    assert.equal(xau.find(m=>m.type==="replay_complete")?.recoveryRequired,true);
+    assert.equal(xau.at(-1)?.type,"recovery_required");
+    assert.equal(journal.appendTick(tick()).accepted,false);
+  } finally { storage.close(); }
+});

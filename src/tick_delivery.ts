@@ -11,6 +11,8 @@ interface SymbolState {
   replaying: boolean;
   replayCompleteSent: boolean;
   recoveryRequired: boolean;
+  recoveryAfterReplay: boolean;
+  recoveryReason: string | null;
 }
 interface DeliveryAttachment {
   resumed: boolean;
@@ -77,12 +79,19 @@ export class TickDeliveryProtocol {
     const attachment: DeliveryAttachment = { resumed: true, symbols: {} };
     for (const symbol of PRICE_SYMBOLS) {
       const state = this.journal.reconcileResume(symbol, cursors[symbol]);
+      const replayableRecovery =
+        state.recoveryRequired &&
+        (state.recoveryReason === "upstream_feed_disconnected" ||
+          state.recoveryReason === "worker_restart_during_active_feed");
       attachment.symbols[symbol] = {
         sentSequence: cursors[symbol].sequence,
         highWatermark: state.highWatermark,
-        replaying: !state.recoveryRequired && state.highWatermark > cursors[symbol].sequence,
+        replaying: (!state.recoveryRequired || replayableRecovery) &&
+          state.highWatermark > cursors[symbol].sequence,
         replayCompleteSent: false,
-        recoveryRequired: state.recoveryRequired,
+        recoveryRequired: state.recoveryRequired && !replayableRecovery,
+        recoveryAfterReplay: replayableRecovery,
+        recoveryReason: state.recoveryReason,
       };
       this.send(socket, { type: "resume_state", protocolVersion: TICK_PROTOCOL_VERSION, ...state });
     }
@@ -161,12 +170,24 @@ export class TickDeliveryProtocol {
           latestCursor.ackedSequence >= state.highWatermark &&
           state.sentSequence >= state.highWatermark) {
         state.replayCompleteSent = true;
+        const recoveryAfterReplay = state.recoveryAfterReplay;
+        state.recoveryAfterReplay = false;
+        if (recoveryAfterReplay) state.recoveryRequired = true;
         socket.serializeAttachment(attachment);
         this.send(socket, {
           type: "replay_complete", protocolVersion: TICK_PROTOCOL_VERSION,
           symbol, highWatermark: state.highWatermark,
-          streamEpoch: this.journal.getCurrentStreamEpoch(), recoveryRequired: false,
+          streamEpoch: this.journal.getCurrentStreamEpoch(),
+          recoveryRequired: recoveryAfterReplay,
         });
+        if (recoveryAfterReplay) {
+          this.send(socket, {
+            type: "recovery_required", protocolVersion: TICK_PROTOCOL_VERSION,
+            symbol, reason: state.recoveryReason ?? "upstream_feed_disconnected",
+            highWatermark: state.highWatermark,
+          });
+          return;
+        }
         return this.pumpSymbol(socket, attachment, symbol);
       }
       socket.serializeAttachment(attachment);
@@ -179,7 +200,10 @@ export class TickDeliveryProtocol {
   private requireRecovery(socket: DeliverySocket, attachment: DeliveryAttachment, symbol: PriceSymbol, reason: string): void {
     try { this.journal.markRecoveryRequired(symbol, reason); } catch { /* fail closed in socket attachment */ }
     const state = attachment.symbols[symbol];
-    if (state) state.recoveryRequired = true;
+    if (state) {
+      state.recoveryRequired = true;
+      state.recoveryAfterReplay = false;
+    }
     socket.serializeAttachment(attachment);
     this.send(socket, {
       type: "recovery_required", protocolVersion: TICK_PROTOCOL_VERSION,

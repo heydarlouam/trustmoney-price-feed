@@ -97,7 +97,7 @@ An ACK may advance only by one sequence. An ACK that skips a sequence is rejecte
 
 Worker→Engine disconnect is recoverable: the Worker continues persisting Ticks and replays unacknowledged events after the Engine reconnects.
 
-BiQuote→Worker interruption is different. The Worker cannot reconstruct source Ticks it never received. An established upstream-session interruption or unclean Worker restart therefore persists `RECOVERY_REQUIRED` for symbol lanes that already accepted Ticks. The Engine independently marks symbols with active orders even if they have no local Tick history. Retained events may still be replayed, but the Worker does not automatically resume executable delivery after reconnect. A separately approved recovery procedure must prove continuity. This prevents a successful Worker replay from being mistaken for proof that no source-side Tick was missed.
+BiQuote→Worker interruption is different. The Worker cannot reconstruct source Ticks it never received. An established upstream-session interruption or unclean Worker restart therefore persists `RECOVERY_REQUIRED` for symbol lanes that already accepted Ticks. The Engine independently marks symbols with active orders even if they have no local Tick history. Retained pre-interruption events are replayed and ACKed first, then the Worker emits `recovery_required`; it does not automatically resume executable delivery after reconnect. A separately approved recovery procedure must prove continuity. This prevents a successful Worker replay from being mistaken for proof that no source-side Tick was missed.
 
 ## Durability, limits, and isolation
 
