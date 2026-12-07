@@ -19,7 +19,7 @@ test("replaces missing or out-of-spread mid with a valid midpoint",()=>{
     const normalized=normalizeTickFields({
       bid:2000.1,ask:2000.3,mid,timestamp:"2026-12-07T00:00:00.000Z",receivedAt,
     });
-    assert.equal(normalized?.mid,2000.2);
+    assert.ok(normalized && Math.abs(normalized.mid - 2000.2) < 1e-10);
   }
 });
 
