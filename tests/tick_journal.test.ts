@@ -151,7 +151,7 @@ test("upstream disconnect and unclean restart remain recovery-required",()=>{
     }
     a.journal.beginUpstreamSession();
     assert.equal(a.journal.appendTick(tick()).accepted,false);
-    assert.equal(a.journal.appendTick(tick("BTCUSD")).accepted,true);
+    assert.equal(a.journal.appendTick(tick("BTCUSD")).accepted,false);
   } finally { a.storage.close(); }
   const b=setup();
   try {
