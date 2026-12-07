@@ -492,6 +492,20 @@ export class PriceHub extends DurableObject<Env> {
     this.lastTickAt = receivedAt;
     this.setFeedStatus("live");
 
+    const localRecoveryReason = this.localRecoveryRequired.get(symbol);
+    if (localRecoveryReason) {
+      // A transient journal failure must not silently clear the in-memory
+      // fail-closed marker if SQLite becomes writable again.
+      try {
+        this.tickJournal.markRecoveryRequired(symbol as PriceSymbol, localRecoveryReason);
+      } catch {
+        // Keep the in-memory guard until durable state can be restored.
+      }
+      this.latestPrices[symbol] = price;
+      this.persistPricesIfDue();
+      return;
+    }
+
     if (!result.accepted) {
       // Latest price remains valuation context only. It is not broadcast as
       // an executable Tick and cannot clear the durable recovery marker.
@@ -604,9 +618,29 @@ export class PriceHub extends DurableObject<Env> {
 
 
   private loadRecoveryCache(): void {
+    const pending = new Map(this.localRecoveryRequired);
+    const durable = this.tickJournal.getRecoveryRequiredSymbols();
     this.localRecoveryRequired.clear();
-    for (const [symbol, reason] of Object.entries(this.tickJournal.getRecoveryRequiredSymbols())) {
+    for (const [symbol, reason] of Object.entries(durable)) {
       this.localRecoveryRequired.set(symbol, reason);
+    }
+    for (const [symbol, reason] of pending) {
+      if (this.localRecoveryRequired.has(symbol)) continue;
+      try {
+        this.tickJournal.markRecoveryRequired(symbol as PriceSymbol, reason);
+        this.localRecoveryRequired.set(symbol, reason);
+      } catch {
+        this.localRecoveryRequired.set(symbol, reason);
+      }
+    }
+  }
+
+  private persistLocalRecoveryRequired(): void {
+    for (const [symbol, reason] of this.localRecoveryRequired) {
+      const cursor = this.tickJournal.getCursor(symbol as PriceSymbol);
+      if (!cursor.recoveryRequired) {
+        this.tickJournal.markRecoveryRequired(symbol as PriceSymbol, reason);
+      }
     }
   }
 
@@ -763,8 +797,17 @@ export class PriceHub extends DurableObject<Env> {
       socket.close(1003, "Invalid JSON protocol message");
       return;
     }
-    this.consumerSocket = socket;
-    this.tickDelivery.handleMessage(socket as unknown as DeliverySocket, parsed);
+    if (!this.tickDelivery.isEngineSocket(socket as unknown as DeliverySocket)) {
+      socket.close(1008, "Engine protocol required");
+      return;
+    }
+    try {
+      this.persistLocalRecoveryRequired();
+      this.consumerSocket = socket;
+      this.tickDelivery.handleMessage(socket as unknown as DeliverySocket, parsed);
+    } catch {
+      socket.close(1011, "Tick journal unavailable");
+    }
   }
 
   async webSocketClose(
