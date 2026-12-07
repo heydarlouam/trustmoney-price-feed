@@ -8,6 +8,7 @@ import {
   type TickJournalStorage,
 } from "./tick_journal.ts";
 import { parseBiQuoteMarketState } from "./market_state";
+import { normalizeTickFields } from "./tick_validation.ts";
 import {
   canAcceptLiveTick,
   effectiveMarketState,
@@ -456,17 +457,7 @@ export class PriceHub extends DurableObject<Env> {
 
     const tick = raw as Record<string, unknown>;
     const symbol = tick.symbol;
-    const bid = Number(tick.bid);
-    const ask = Number(tick.ask);
-
-    if (
-      typeof symbol !== "string" ||
-      !SYMBOLS.includes(symbol as PriceSymbol) ||
-      !Number.isFinite(bid) ||
-      !Number.isFinite(ask) ||
-      bid <= 0 ||
-      ask < bid
-    ) return;
+    if (typeof symbol !== "string" || !SYMBOLS.includes(symbol as PriceSymbol)) return;
 
     // REST market state is authoritative. A SignalR Tick must never reopen a
     // symbol that BiQuote reports closed or whose state is still unknown.
@@ -475,13 +466,22 @@ export class PriceHub extends DurableObject<Env> {
     }
 
     const receivedAt = new Date().toISOString();
+    const normalized = normalizeTickFields({
+      bid: tick.bid,
+      ask: tick.ask,
+      mid: tick.mid,
+      timestamp: tick.timestamp,
+      receivedAt,
+    });
+    if (!normalized) return;
+    const { bid, ask, mid, timestamp } = normalized;
     const price: PriceTick = {
       type: "tick",
       symbol,
       bid,
       ask,
-      mid: Number.isFinite(Number(tick.mid)) ? Number(tick.mid) : (bid + ask) / 2,
-      timestamp: typeof tick.timestamp === "string" ? tick.timestamp : receivedAt,
+      mid,
+      timestamp,
       receivedAt,
       source: "BiQuote",
       marketState: "unknown",
@@ -491,7 +491,7 @@ export class PriceHub extends DurableObject<Env> {
       symbol: symbol as PriceSymbol,
       bid,
       ask,
-      mid: price.mid ?? (bid + ask) / 2,
+      mid,
       timestamp: price.timestamp,
       receivedAt,
       source: "BiQuote",
