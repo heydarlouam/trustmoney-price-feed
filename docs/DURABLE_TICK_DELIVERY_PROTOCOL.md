@@ -11,7 +11,7 @@ Status: Worker-side protocol and PriceHub wiring implemented on PR #4 (`feat/dur
 - ACK cursors are contiguous and independent per symbol. Duplicate ACKs are idempotent.
 - Unacknowledged events survive Engine disconnect and Worker Durable Object restart.
 - Reconnect reconciles the Engine's durable cursor, captures a per-symbol high-watermark, replays through it, then switches to ordered live delivery.
-- Missing retention, storage failure, sequence inconsistency, or upstream session interruption sets durable `RECOVERY_REQUIRED`; reconnect or latest quote never clears it.
+- Missing retention, storage failure, malformed upstream frames/quotes, sequence inconsistency, or upstream session interruption sets durable `RECOVERY_REQUIRED`; reconnect or latest quote never clears it. If resume discovers an actual retention/cursor gap, that non-replayable reason overrides an earlier replayable interruption reason.
 - One active Engine consumer is supported. Multi-Engine routing/fan-out is out of scope.
 
 ## WebSocket messages
@@ -145,13 +145,15 @@ BiQuote→Worker interruption is different. The Worker cannot reconstruct source
 - Engine disconnect/reconnect and Worker restart.
 - Retention cap, missing sequence, storage failure, and symbol isolation.
 - Upstream session interruption persists recovery across reconnect.
+- Invalid SignalR frame/ReceiveTick payload handling and per-symbol malformed quote isolation.
+- ACK database failure, including failure to persist the recovery marker, remains locally fail-closed.
 - Authenticated WebSocket only and one active Engine consumer.
 
 
 ## Verification status
 
-- PR #4 final verified head at this checkpoint: `77572a7f4d9aa643f39dad418cf5d3fd89c45c0a`.
-- GitHub Actions PR run [47737706760](https://github.com/heydarlouam/trustmoney-price-feed/actions/runs/47737706760) passed 33 tests, TypeScript checks, and `wrangler deploy --dry-run`.
-- The 33 tests use Node's SQLite implementation with the same SQL schema and transaction semantics. This is not a substitute for live Durable Object acceptance.
+- PR #4 verified code head at this checkpoint: `2579728109eaa73dabaa3f0aea3b66cceb140a01`.
+- GitHub Actions PR run [47738628475](https://github.com/heydarlouam/trustmoney-price-feed/actions/runs/47738628475) passed 39 tests, TypeScript checks, and `wrangler deploy --dry-run`.
+- The 39 tests use Node's SQLite implementation with the same SQL schema and transaction semantics. This is not a substitute for live Durable Object acceptance.
 - No Cloudflare deployment, production secret change, or live Worker configuration change was made.
 - Engine protocol-v1 client support and live replay/ACK/disconnect acceptance remain pending.
