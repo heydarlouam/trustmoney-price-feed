@@ -133,6 +133,49 @@ test("socket send failure leaves the Tick durable and replayable without recover
   } finally { storage.close(); }
 });
 
+test("ACK storage failure enters local recovery even if SQLite cannot persist the marker",()=>{
+  const base=new SqliteStorage();
+  let failAck=true;
+  let failRecovery=true;
+  const faulty:TickJournalStorage={
+    sql:{
+      exec:(query,...values)=>{
+        if(failAck&&query.includes("SET acked_sequence")) {
+          failAck=false;
+          throw new Error("simulated_ack_storage_failure");
+        }
+        if(failRecovery&&query.includes("SET recovery_required=1")) {
+          failRecovery=false;
+          throw new Error("simulated_recovery_storage_failure");
+        }
+        return base.sql.exec(query,...values);
+      },
+    },
+    transactionSync:(fn)=>base.transactionSync(fn),
+  };
+  try {
+    const journal=new TickJournal(faulty);
+    journal.beginUpstreamSession();
+    const event=journal.appendTick(tick());
+    assert.equal(event.accepted,true);
+    if(!event.accepted)return;
+    const recovery:Array<{symbol:string;reason:string}>=[];
+    const protocol=new TickDeliveryProtocol(journal,undefined,(symbol,reason)=>{
+      recovery.push({symbol,reason});
+    });
+    const socket=new FakeSocket();
+    protocol.initializeSocket(socket);
+    protocol.handleMessage(socket,resume());
+    protocol.handleMessage(socket,{
+      type:"ack",protocolVersion:1,symbol:"XAUUSD",sequence:1,
+      streamEpoch:1,eventId:event.event.eventId,
+    });
+    assert.deepEqual(recovery,[{symbol:"XAUUSD",reason:"ack_failed"}]);
+    assert.equal(socket.messages.at(-1)?.type,"recovery_required");
+    assert.equal(journal.getCursor("XAUUSD").recoveryRequired,false);
+  } finally { base.close(); }
+});
+
 test("ACK cannot skip or acknowledge a Tick that was not sent",()=>{
   const storage=new SqliteStorage();
   try {
