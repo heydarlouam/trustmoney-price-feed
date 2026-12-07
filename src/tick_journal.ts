@@ -146,20 +146,46 @@ export class TickJournal {
     }
   }
   acknowledge(input: { symbol: PriceSymbol; sequence: number; streamEpoch: number; eventId: string }): { duplicate: boolean; acknowledgedSequence: number } {
-    return this.storage.transactionSync(() => {
+    if (!Number.isSafeInteger(input.sequence) || input.sequence < 1 ||
+        !Number.isSafeInteger(input.streamEpoch) || input.streamEpoch < 1 ||
+        typeof input.eventId !== "string" || input.eventId.length === 0) {
+      throw new TickJournalError("invalid_ack");
+    }
+    type AckOutcome =
+      | { ok: true; duplicate: boolean; acknowledgedSequence: number }
+      | { ok: false; code: string };
+    const outcome = this.storage.transactionSync<AckOutcome>(() => {
       const c = this.getCursor(input.symbol);
-      if (input.sequence <= c.ackedSequence) return { duplicate: true, acknowledgedSequence: c.ackedSequence };
-      if (input.sequence !== c.ackedSequence + 1) throw new TickJournalError("ack_non_contiguous");
-      const e = this.rows("SELECT stream_epoch,event_id FROM tick_events WHERE symbol=? AND sequence=?",input.symbol,input.sequence)[0];
-      if (!e) { this.setRecovery(input.symbol,"acknowledged_event_missing"); throw new TickJournalError("acknowledged_event_missing"); }
-      if (Number(e.stream_epoch) !== input.streamEpoch || e.event_id !== input.eventId) {
-        this.setRecovery(input.symbol,"acknowledged_event_identity_mismatch");
-        throw new TickJournalError("acknowledged_event_identity_mismatch");
+      if (input.sequence <= c.ackedSequence) {
+        return { ok: true, duplicate: true, acknowledgedSequence: c.ackedSequence };
       }
-      this.storage.sql.exec("UPDATE tick_cursors SET acked_sequence=?,acked_epoch=? WHERE symbol=?",input.sequence,input.streamEpoch,input.symbol);
-      this.storage.sql.exec("DELETE FROM tick_events WHERE symbol=? AND sequence<=?",input.symbol,input.sequence);
-      return { duplicate: false, acknowledgedSequence: input.sequence };
+      if (input.sequence !== c.ackedSequence + 1) {
+        return { ok: false, code: "ack_non_contiguous" };
+      }
+      const e = this.rows(
+        "SELECT stream_epoch,event_id FROM tick_events WHERE symbol=? AND sequence=?",
+        input.symbol, input.sequence,
+      )[0];
+      if (!e) {
+        this.setRecovery(input.symbol, "acknowledged_event_missing");
+        return { ok: false, code: "acknowledged_event_missing" };
+      }
+      if (Number(e.stream_epoch) !== input.streamEpoch || e.event_id !== input.eventId) {
+        this.setRecovery(input.symbol, "acknowledged_event_identity_mismatch");
+        return { ok: false, code: "acknowledged_event_identity_mismatch" };
+      }
+      this.storage.sql.exec(
+        "UPDATE tick_cursors SET acked_sequence=?,acked_epoch=? WHERE symbol=?",
+        input.sequence, input.streamEpoch, input.symbol,
+      );
+      this.storage.sql.exec(
+        "DELETE FROM tick_events WHERE symbol=? AND sequence<=?",
+        input.symbol, input.sequence,
+      );
+      return { ok: true, duplicate: false, acknowledgedSequence: input.sequence };
     });
+    if (!outcome.ok) throw new TickJournalError(outcome.code);
+    return { duplicate: outcome.duplicate, acknowledgedSequence: outcome.acknowledgedSequence };
   }
   reconcileResume(symbol: PriceSymbol, engine: EngineCursor): ResumeState {
     if (!Number.isSafeInteger(engine.sequence) || engine.sequence < 0 || !Number.isSafeInteger(engine.streamEpoch) || engine.streamEpoch < 0) {
