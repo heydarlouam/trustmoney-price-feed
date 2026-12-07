@@ -178,6 +178,10 @@ export class PriceHub extends DurableObject<Env> {
     // Health endpoint
     if (url.pathname === "/health") {
       const engineSocket = this.getConsumerSocket();
+      const recoveryRequiredSymbols = {
+        ...this.tickJournal.getRecoveryRequiredSymbols(),
+        ...Object.fromEntries(this.localRecoveryRequired),
+      };
       const tickJournal = Object.fromEntries(
         SYMBOLS.map((symbol) => {
           const cursor = this.tickJournal.getCursor(symbol);
@@ -191,7 +195,8 @@ export class PriceHub extends DurableObject<Env> {
         }),
       );
       return Response.json({
-        status: this.localRecoveryRequired.size > 0 || !isHealthyFeedStatus(this.feedStatus)
+        status: Object.keys(recoveryRequiredSymbols).length > 0 ||
+          !isHealthyFeedStatus(this.feedStatus) || !hasConfiguredEngineToken(this.priceFeedToken)
           ? "degraded" : "ok",
         service: "trustmoney-price-hub",
         provider: "BiQuote",
@@ -207,7 +212,8 @@ export class PriceHub extends DurableObject<Env> {
         lastTickAt: this.lastTickAt,
         streamEpoch: this.tickJournal.getCurrentStreamEpoch(),
         tickJournal,
-        recoveryRequiredSymbols: Object.fromEntries(this.localRecoveryRequired),
+        engineAuthConfigured: hasConfiguredEngineToken(this.priceFeedToken),
+        recoveryRequiredSymbols,
         marketStates: Object.fromEntries(
           SYMBOLS.map((s) => [
             s,
