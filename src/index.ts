@@ -24,6 +24,16 @@ const SIGNALR_SEPARATOR = "\x1e";
 // The alarm is a watchdog, reconnect trigger and authoritative market-state poll.
 const SWEEP_INTERVAL_MS = 15 * 1000;
 const BIQUOTE_API = "https://biquote.io/api";
+const ENGINE_TOKEN_MIN_LENGTH = 32;
+
+function constantTimeEqual(left: string, right: string): boolean {
+  if (left.length !== right.length) return false;
+  let difference = 0;
+  for (let index = 0; index < left.length; index++) {
+    difference |= left.charCodeAt(index) ^ right.charCodeAt(index);
+  }
+  return difference === 0;
+}
 
 type MarketState = "open" | "closed" | "unknown";
 interface MarketStateRecord {
@@ -74,6 +84,9 @@ export class PriceHub extends DurableObject<Env> {
   private lastPersistAt = 0;
 
   private testToken: string | undefined;
+  private priceFeedToken: string | undefined;
+  private readonly tickJournal: TickJournal;
+  private readonly tickDelivery: TickDeliveryProtocol;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
