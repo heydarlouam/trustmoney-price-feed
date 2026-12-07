@@ -191,3 +191,16 @@ test("retention ceiling replays accepted prefix before recovery lock",()=>{
     assert.equal(journal.appendTick(tick()).accepted,false);
   } finally { storage.close(); }
 });
+
+
+test("upstream reconnect does not request resume before initial handshake",()=>{
+  const storage=new SqliteStorage();
+  try {
+    const journal=new TickJournal(storage);
+    const protocol=new TickDeliveryProtocol(journal);
+    const socket=new FakeSocket();
+    protocol.initializeSocket(socket);
+    protocol.requestResumeAfterUpstreamReconnect(socket);
+    assert.equal(socket.messages.some(m=>m.type==="resume_required"),false);
+  } finally { storage.close(); }
+});

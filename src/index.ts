@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { TickDeliveryProtocol, type DeliverySocket } from "./tick_delivery.ts";
+import { hasConfiguredEngineToken, verifyEngineBearerToken } from "./auth.ts";
 import {
   DEFAULT_MAX_UNACKED_TICKS_PER_SYMBOL,
   PRICE_SYMBOLS,
@@ -25,17 +26,6 @@ const SIGNALR_SEPARATOR = "\x1e";
 // The alarm is a watchdog, reconnect trigger and authoritative market-state poll.
 const SWEEP_INTERVAL_MS = 15 * 1000;
 const BIQUOTE_API = "https://biquote.io/api";
-const ENGINE_TOKEN_MIN_LENGTH = 32;
-
-function constantTimeEqual(left: string, right: string): boolean {
-  if (left.length !== right.length) return false;
-  let difference = 0;
-  for (let index = 0; index < left.length; index++) {
-    difference |= left.charCodeAt(index) ^ right.charCodeAt(index);
-  }
-  return difference === 0;
-}
-
 type MarketState = "open" | "closed" | "unknown";
 interface MarketStateRecord {
   marketState: MarketState;
@@ -117,14 +107,14 @@ export class PriceHub extends DurableObject<Env> {
     const url = new URL(request.url);
 
     if (url.pathname === "/ws") {
-      if (!this.priceFeedToken || this.priceFeedToken.length < ENGINE_TOKEN_MIN_LENGTH) {
+      if (!hasConfiguredEngineToken(this.priceFeedToken)) {
         return new Response("Price feed authentication is not configured", { status: 503 });
       }
       const authorization = request.headers.get("authorization") ?? "";
       const providedToken = authorization.startsWith("Bearer ")
         ? authorization.slice("Bearer ".length)
         : "";
-      if (!constantTimeEqual(providedToken, this.priceFeedToken)) {
+      if (!verifyEngineBearerToken(authorization, this.priceFeedToken)) {
         return new Response("Unauthorized", { status: 401 });
       }
     }
