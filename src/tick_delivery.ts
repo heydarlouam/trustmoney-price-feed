@@ -111,7 +111,8 @@ export class TickDeliveryProtocol {
         (state.recoveryReason === "upstream_feed_disconnected" ||
           state.recoveryReason === "worker_restart_during_active_feed" ||
           state.recoveryReason === "unacknowledged_retention_limit_reached" ||
-          state.recoveryReason === "durable_tick_append_failed");
+          state.recoveryReason === "durable_tick_append_failed" ||
+          state.recoveryReason === "tick_journal_state_unavailable");
       attachment.symbols[symbol] = {
         sentSequence: cursors[symbol].sequence,
         highWatermark: state.highWatermark,
