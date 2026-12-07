@@ -97,7 +97,7 @@ An ACK may advance only by one sequence. An ACK that skips a sequence is rejecte
 
 Worker→Engine disconnect is recoverable: the Worker continues persisting Ticks and replays unacknowledged events after the Engine reconnects.
 
-BiQuote→Worker interruption is different. The Worker cannot reconstruct source Ticks it never received. An established upstream-session interruption persists `RECOVERY_REQUIRED` for symbol lanes that already accepted Ticks; the Engine independently marks symbols with active orders even if they have no local Tick history. An unclean Durable Object restart while the persisted upstream session is active marks all seven lanes, because the Worker cannot prove which symbols may have missed source events. Retained pre-interruption events are replayed and ACKed first, then the Worker emits `recovery_required`; it does not automatically resume executable delivery after reconnect. A separately approved recovery procedure must prove continuity. This prevents a successful Worker replay from being mistaken for proof that no source-side Tick was missed.
+BiQuote→Worker interruption is different. The Worker cannot reconstruct source Ticks it never received. An established BiQuote upstream-session interruption persists `RECOVERY_REQUIRED` for all seven subscribed symbol lanes because they share one SignalR connection and the Worker cannot prove which symbols missed source events. An unclean Durable Object restart while the persisted upstream session is active has the same all-symbol effect. This is distinct from a per-symbol retention or storage fault, which locks only that symbol. This PR intentionally adds no force-clear endpoint; recovery requires a separately approved procedure. Retained pre-interruption events are replayed and ACKed first, then the Worker emits `recovery_required`; it does not automatically resume executable delivery after reconnect. A separately approved recovery procedure must prove continuity. This prevents a successful Worker replay from being mistaken for proof that no source-side Tick was missed.
 
 ## Durability, limits, and isolation
 
@@ -105,7 +105,7 @@ BiQuote→Worker interruption is different. The Worker cannot reconstruct source
 - Event insertion and sequence advancement are one synchronous transaction.
 - ACK cursor advancement and acknowledged-row pruning are one synchronous transaction.
 - A failed durable append is never broadcast as an accepted Tick.
-- Unacknowledged retention has a configurable high safety ceiling per symbol. Reaching it marks only that symbol `RECOVERY_REQUIRED`; other symbol lanes continue.
+- Unacknowledged retention has a configurable high safety ceiling per symbol. Reaching it marks only that symbol `RECOVERY_REQUIRED`; other symbol lanes continue. The accepted contiguous prefix is replayed before the recovery marker is delivered.
 - There is no in-memory-only fallback for accepted Ticks.
 - One active Engine consumer is supported; a newer Engine connection supersedes the older socket.
 

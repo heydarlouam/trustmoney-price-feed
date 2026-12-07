@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { TickDeliveryProtocol } from "./tick_delivery.ts";
+import { TickDeliveryProtocol, type DeliverySocket } from "./tick_delivery.ts";
 import {
   DEFAULT_MAX_UNACKED_TICKS_PER_SYMBOL,
   PRICE_SYMBOLS,
@@ -25,6 +25,15 @@ const SIGNALR_SEPARATOR = "\x1e";
 const SWEEP_INTERVAL_MS = 15 * 1000;
 const BIQUOTE_API = "https://biquote.io/api";
 const ENGINE_TOKEN_MIN_LENGTH = 32;
+
+function constantTimeEqual(left: string, right: string): boolean {
+  if (left.length !== right.length) return false;
+  let difference = 0;
+  for (let index = 0; index < left.length; index++) {
+    difference |= left.charCodeAt(index) ^ right.charCodeAt(index);
+  }
+  return difference === 0;
+}
 
 type MarketState = "open" | "closed" | "unknown";
 interface MarketStateRecord {
@@ -114,7 +123,7 @@ export class PriceHub extends DurableObject<Env> {
       const providedToken = authorization.startsWith("Bearer ")
         ? authorization.slice("Bearer ".length)
         : "";
-      if (!this.constantTimeEquals(providedToken, this.priceFeedToken)) {
+      if (!constantTimeEqual(providedToken, this.priceFeedToken)) {
         return new Response("Unauthorized", { status: 401 });
       }
     }
@@ -223,7 +232,7 @@ export class PriceHub extends DurableObject<Env> {
 
       this.ctx.acceptWebSocket(server);
       this.consumerSocket = server;
-      this.tickDelivery.initializeSocket(server);
+      this.tickDelivery.initializeSocket(server as unknown as DeliverySocket);
 
       server.send(
         JSON.stringify({
@@ -417,13 +426,8 @@ export class PriceHub extends DurableObject<Env> {
     );
 
     try {
-      const previousEpoch = this.tickJournal.getCurrentStreamEpoch();
       this.tickJournal.beginUpstreamSession();
       this.loadRecoveryCache();
-      const consumer = this.getConsumerSocket();
-      if (previousEpoch > 0 && consumer && this.tickDelivery.isEngineSocket(consumer)) {
-        this.tickDelivery.requestResumeAfterUpstreamReconnect(consumer);
-      }
     } catch {
       this.setFeedStatus("error");
       socket.close(1011, "Tick journal unavailable");
@@ -432,6 +436,12 @@ export class PriceHub extends DurableObject<Env> {
 
     this.setFeedStatus("subscribed");
     this.broadcastRecoveryRequired();
+    const engineSocket = this.getConsumerSocket();
+    if (engineSocket) {
+      this.tickDelivery.requestResumeAfterUpstreamReconnect(
+        engineSocket as unknown as DeliverySocket,
+      );
+    }
     // Revalidate all symbols immediately after subscription so clients do not
     // wait for the next watchdog alarm after a reconnect.
     void this.refreshMarketStates();
@@ -601,14 +611,6 @@ export class PriceHub extends DurableObject<Env> {
     if (!isHealthyFeedStatus(status)) this.broadcastRecoveryRequired();
   }
 
-  private constantTimeEquals(left: string, right: string): boolean {
-    if (left.length !== right.length) return false;
-    let difference = 0;
-    for (let index = 0; index < left.length; index++) {
-      difference |= left.charCodeAt(index) ^ right.charCodeAt(index);
-    }
-    return difference === 0;
-  }
 
   private loadRecoveryCache(): void {
     this.localRecoveryRequired.clear();
@@ -641,7 +643,9 @@ export class PriceHub extends DurableObject<Env> {
   private getConsumerSocket(): WebSocket | null {
     if (this.consumerSocket?.readyState === WebSocket.OPEN) return this.consumerSocket;
     const socket = this.ctx.getWebSockets().find(
-      (candidate) => candidate.readyState === WebSocket.OPEN,
+      (candidate) =>
+        candidate.readyState === WebSocket.OPEN &&
+        this.tickDelivery.isEngineSocket(candidate as unknown as DeliverySocket),
     ) ?? null;
     this.consumerSocket = socket;
     return socket;
@@ -768,12 +772,8 @@ export class PriceHub extends DurableObject<Env> {
       socket.close(1003, "Invalid JSON protocol message");
       return;
     }
-    if (!this.tickDelivery.isEngineSocket(socket)) {
-      socket.close(1008, "Engine protocol required");
-      return;
-    }
     this.consumerSocket = socket;
-    this.tickDelivery.handleMessage(socket, parsed);
+    this.tickDelivery.handleMessage(socket as unknown as DeliverySocket, parsed);
   }
 
   async webSocketClose(

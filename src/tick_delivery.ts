@@ -69,7 +69,8 @@ export class TickDeliveryProtocol {
   }
 
   requestResumeAfterUpstreamReconnect(socket: DeliverySocket): void {
-    if (!this.isEngineSocket(socket)) return;
+    const current = this.attachment(socket);
+    if (!current.engineProtocol || !current.resumed) return;
     socket.serializeAttachment({ engineProtocol: true, resumed: false, symbols: {} } satisfies DeliveryAttachment);
     this.send(socket, {
       type: "resume_required",
@@ -97,7 +98,9 @@ export class TickDeliveryProtocol {
       const replayableRecovery =
         state.recoveryRequired &&
         (state.recoveryReason === "upstream_feed_disconnected" ||
-          state.recoveryReason === "worker_restart_during_active_feed");
+          state.recoveryReason === "worker_restart_during_active_feed" ||
+          state.recoveryReason === "unacknowledged_retention_limit_reached" ||
+          state.recoveryReason === "durable_tick_append_failed");
       attachment.symbols[symbol] = {
         sentSequence: cursors[symbol].sequence,
         highWatermark: state.highWatermark,

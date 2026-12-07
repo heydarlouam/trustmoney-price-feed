@@ -112,11 +112,7 @@ export class TickJournal {
     return this.storage.transactionSync(() => {
       if (Number(this.meta().upstream_session_active) !== 1) return false;
       // The BiQuote upstream session is shared; no symbol can be assumed continuous across its outage.
-      for (const symbol of PRICE_SYMBOLS) {
-        if (reason === "worker_restart_during_active_feed" || this.getCursor(symbol).nextSequence > 1) {
-          this.setRecovery(symbol, reason);
-        }
-      }
+      for (const symbol of PRICE_SYMBOLS) this.setRecovery(symbol, reason);
       this.storage.sql.exec("UPDATE tick_meta SET upstream_session_active=0 WHERE id=1");
       return true;
     });

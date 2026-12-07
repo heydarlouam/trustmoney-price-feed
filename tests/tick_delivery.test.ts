@@ -169,3 +169,25 @@ test("upstream interruption replays accepted events before requiring recovery",(
     assert.equal(journal.appendTick(tick()).accepted,false);
   } finally { storage.close(); }
 });
+
+
+test("retention ceiling replays accepted prefix before recovery lock",()=>{
+  const storage=new SqliteStorage();
+  try {
+    let n=0;
+    const journal=new TickJournal(storage,{maxUnackedTicksPerSymbol:1,eventIdFactory:()=>`evt-${++n}`});
+    journal.beginUpstreamSession();
+    const accepted=journal.appendTick(tick());
+    const dropped=journal.appendTick(tick());
+    assert.equal(accepted.accepted,true); assert.equal(dropped.accepted,false);
+    if(!accepted.accepted)return;
+    const protocol=new TickDeliveryProtocol(journal,8),socket=new FakeSocket();
+    protocol.initializeSocket(socket); protocol.handleMessage(socket,resume());
+    assert.deepEqual(socket.messages.filter(m=>m.type==="tick_event"&&m.symbol==="XAUUSD").map(m=>m.sequence),[1]);
+    protocol.handleMessage(socket,{type:"ack",protocolVersion:1,symbol:"XAUUSD",sequence:1,streamEpoch:1,eventId:accepted.event.eventId});
+    const xau=socket.messages.filter(m=>m.symbol==="XAUUSD");
+    assert.equal(xau.find(m=>m.type==="replay_complete")?.recoveryRequired,true);
+    assert.equal(xau.at(-1)?.type,"recovery_required");
+    assert.equal(journal.appendTick(tick()).accepted,false);
+  } finally { storage.close(); }
+});

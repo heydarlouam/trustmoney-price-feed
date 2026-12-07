@@ -146,9 +146,8 @@ test("upstream disconnect and unclean restart remain recovery-required",()=>{
   try {
     a.journal.beginUpstreamSession(); a.journal.appendTick(tick());
     assert.equal(a.journal.markUpstreamDisconnected(),true);
-    assert.equal(a.journal.getCursor("XAUUSD").recoveryRequired,true);
-    for(const symbol of PRICE_SYMBOLS.filter(s => s !== "XAUUSD")) {
-      assert.equal(a.journal.getCursor(symbol).recoveryRequired,false);
+    for (const symbol of PRICE_SYMBOLS) {
+      assert.equal(a.journal.getCursor(symbol).recoveryRequired,true);
     }
     a.journal.beginUpstreamSession();
     assert.equal(a.journal.appendTick(tick()).accepted,false);
