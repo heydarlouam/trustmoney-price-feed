@@ -5,6 +5,12 @@ export interface NormalizedTickFields {
   timestamp: string;
 }
 
+function numeric(value: unknown): number {
+  if (typeof value === "number") return value;
+  if (typeof value === "string" && value.trim().length > 0) return Number(value);
+  return Number.NaN;
+}
+
 export function normalizeTickFields(input: {
   bid: unknown;
   ask: unknown;
@@ -12,13 +18,13 @@ export function normalizeTickFields(input: {
   timestamp: unknown;
   receivedAt: string;
 }): NormalizedTickFields | null {
-  const bid = Number(input.bid);
-  const ask = Number(input.ask);
+  const bid = numeric(input.bid);
+  const ask = numeric(input.ask);
   if (!Number.isFinite(bid) || !Number.isFinite(ask) || bid <= 0 || ask < bid) {
     return null;
   }
 
-  const candidateMid = Number(input.mid);
+  const candidateMid = numeric(input.mid);
   const mid = Number.isFinite(candidateMid) && candidateMid >= bid && candidateMid <= ask
     ? candidateMid
     : bid + (ask - bid) / 2;
