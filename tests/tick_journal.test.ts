@@ -58,6 +58,47 @@ test("ACK is contiguous, duplicate-safe, and prunes acknowledged rows",()=>{
   } finally { storage.close(); }
 });
 
+test("invalid ACK identity persists recovery-required state",()=>{
+  const {journal,storage}=setup();
+  try {
+    journal.beginUpstreamSession();
+    const event=journal.appendTick(tick());
+    assert.equal(event.accepted,true);
+    if(!event.accepted)return;
+    assert.throws(
+      ()=>journal.acknowledge({
+        symbol:"XAUUSD",sequence:1,streamEpoch:1,eventId:"wrong-event-id",
+      }),
+      (error:unknown)=>error instanceof TickJournalError &&
+        error.code==="acknowledged_event_identity_mismatch",
+    );
+    assert.equal(journal.getCursor("XAUUSD").recoveryRequired,true);
+    const reopened=new TickJournal(storage);
+    assert.equal(reopened.getCursor("XAUUSD").recoveryRequired,true);
+    assert.equal(reopened.getCursor("XAUUSD").recoveryReason,"acknowledged_event_identity_mismatch");
+    assert.equal(reopened.getUnackedCount("XAUUSD"),1);
+  } finally { storage.close(); }
+});
+
+test("missing ACK event persists recovery-required state",()=>{
+  const {journal,storage}=setup();
+  try {
+    journal.beginUpstreamSession();
+    const event=journal.appendTick(tick());
+    assert.equal(event.accepted,true);
+    if(!event.accepted)return;
+    storage.sql.exec("DELETE FROM tick_events WHERE symbol=? AND sequence=?","XAUUSD",1);
+    assert.throws(
+      ()=>journal.acknowledge({
+        symbol:"XAUUSD",sequence:1,streamEpoch:1,eventId:event.event.eventId,
+      }),
+      (error:unknown)=>error instanceof TickJournalError &&
+        error.code==="acknowledged_event_missing",
+    );
+    assert.equal(new TickJournal(storage).getCursor("XAUUSD").recoveryRequired,true);
+  } finally { storage.close(); }
+});
+
 test("resume reconciles a lost ACK using Engine durable cursor",()=>{
   const {journal,storage}=setup();
   try {
