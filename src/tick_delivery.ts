@@ -53,6 +53,11 @@ export class TickDeliveryProtocol {
     return this.attachment(socket).engineProtocol === true;
   }
 
+  isResumedSocket(socket: DeliverySocket): boolean {
+    const attachment = this.attachment(socket);
+    return attachment.engineProtocol === true && attachment.resumed;
+  }
+
   handleMessage(socket: DeliverySocket, value: unknown): void {
     if (!value || typeof value !== "object") return this.protocolError(socket, "invalid_message");
     const message = value as Record<string, unknown>;
