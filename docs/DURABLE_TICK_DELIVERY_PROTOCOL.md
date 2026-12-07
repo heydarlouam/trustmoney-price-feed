@@ -1,6 +1,6 @@
 # Durable Tick Delivery Protocol
 
-Status: implementation in progress on `feat/durable-tick-delivery-protocol`.
+Status: Worker-side protocol and PriceHub wiring implemented on PR #4 (`feat/durable-tick-delivery-protocol`). Engine protocol-v1 integration, live Cloudflare acceptance, and the explicit recovery-clear runbook remain open.
 
 ## Guarantees
 
@@ -76,11 +76,33 @@ The Engine sends ACK only after the exact event is committed to its local SQLite
 
 An ACK may advance only by one sequence. An ACK that skips a sequence is rejected. Duplicate ACKs at or below the persisted cursor do not advance state.
 
+### Worker → Engine: resume_required
+
+If an established Engine WebSocket survives a BiQuote upstream-session reconnect, the Worker resets that socket's resume state and sends:
+
+```json
+{
+  "type": "resume_required",
+  "protocolVersion": 1,
+  "reason": "upstream_session_reconnected"
+}
+```
+
+The Engine must resend its current durable per-symbol cursors. This does not reset or discard the Engine's local Tick journal.
+
 ### Worker → Engine: replay_complete / recovery_required
 
 `replay_complete` is sent per symbol only after its ACK cursor reaches the high-watermark captured at resume. New live events remain durably queued behind that high-watermark.
 
 `recovery_required` reports a symbol whose continuity cannot be proven. It carries a stable reason code. It is not cleared by reconnect, market-open state, or a latest quote.
+
+## Authentication and single consumer
+
+- The Engine endpoint is `/ws` and requires `Authorization: Bearer <PRICE_FEED_TOKEN>`.
+- The secret must be at least 32 characters and is never stored in repository files or query parameters.
+- Missing or invalid configuration fails closed.
+- A newly authenticated Engine connection supersedes the previous Engine socket. Multi-Engine routing is out of scope.
+- The protocol send window is 128 in-flight events per symbol. Backlog is retained in SQLite and drained as contiguous ACKs arrive.
 
 ## Resume algorithm
 
@@ -124,3 +146,12 @@ BiQuote→Worker interruption is different. The Worker cannot reconstruct source
 - Retention cap, missing sequence, storage failure, and symbol isolation.
 - Upstream session interruption persists recovery across reconnect.
 - Authenticated WebSocket only and one active Engine consumer.
+
+
+## Verification status
+
+- PR #4 final verified head at this checkpoint: `77572a7f4d9aa643f39dad418cf5d3fd89c45c0a`.
+- GitHub Actions PR run [47737706760](https://github.com/heydarlouam/trustmoney-price-feed/actions/runs/47737706760) passed 33 tests, TypeScript checks, and `wrangler deploy --dry-run`.
+- The 33 tests use Node's SQLite implementation with the same SQL schema and transaction semantics. This is not a substitute for live Durable Object acceptance.
+- No Cloudflare deployment, production secret change, or live Worker configuration change was made.
+- Engine protocol-v1 client support and live replay/ACK/disconnect acceptance remain pending.
