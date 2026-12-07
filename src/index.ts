@@ -88,7 +88,11 @@ export class PriceHub extends DurableObject<Env> {
       ctx.storage as unknown as TickJournalStorage,
       { maxUnackedTicksPerSymbol: configuredRetention },
     );
-    this.tickDelivery = new TickDeliveryProtocol(this.tickJournal);
+    this.tickDelivery = new TickDeliveryProtocol(
+      this.tickJournal,
+      undefined,
+      (symbol, reason) => this.localRecoveryRequired.set(symbol, reason),
+    );
     this.loadRecoveryCache();
 
     ctx.blockConcurrencyWhile(async () => {
