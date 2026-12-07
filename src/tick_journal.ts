@@ -118,8 +118,11 @@ export class TickJournal {
     });
   }
   appendTick(input: TickInput): AppendResult {
-    const eventId = this.makeEventId();
     try {
+      const eventId = this.makeEventId();
+      if (typeof eventId !== "string" || eventId.length === 0) {
+        throw new TickJournalError("event_id_generation_failed");
+      }
       return this.storage.transactionSync(() => {
         const c = this.getCursor(input.symbol);
         if (c.recoveryRequired) return { accepted: false, recoveryRequired: true, reason: c.recoveryReason ?? "recovery_required" };
