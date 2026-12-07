@@ -15,6 +15,7 @@ interface SymbolState {
   recoveryReason: string | null;
 }
 interface DeliveryAttachment {
+  engineProtocol: true;
   resumed: boolean;
   symbols: Partial<Record<PriceSymbol, SymbolState>>;
 }
@@ -45,7 +46,11 @@ export class TickDeliveryProtocol {
   }
 
   initializeSocket(socket: DeliverySocket): void {
-    socket.serializeAttachment({ resumed: false, symbols: {} } satisfies DeliveryAttachment);
+    socket.serializeAttachment({ engineProtocol: true, resumed: false, symbols: {} } satisfies DeliveryAttachment);
+  }
+
+  isEngineSocket(socket: DeliverySocket): boolean {
+    return this.attachment(socket).engineProtocol === true;
   }
 
   handleMessage(socket: DeliverySocket, value: unknown): void {
@@ -76,7 +81,7 @@ export class TickDeliveryProtocol {
       cursors[symbol] = cursor;
     }
 
-    const attachment: DeliveryAttachment = { resumed: true, symbols: {} };
+    const attachment: DeliveryAttachment = { engineProtocol: true, resumed: true, symbols: {} };
     for (const symbol of PRICE_SYMBOLS) {
       const state = this.journal.reconcileResume(symbol, cursors[symbol]);
       const replayableRecovery =
@@ -221,7 +226,7 @@ export class TickDeliveryProtocol {
   private attachment(socket: DeliverySocket): DeliveryAttachment {
     try {
       const value = socket.deserializeAttachment() as Partial<DeliveryAttachment> | null;
-      if (value && typeof value.resumed === "boolean" && value.symbols) return value as DeliveryAttachment;
+      if (value && value.engineProtocol === true && typeof value.resumed === "boolean" && value.symbols) return value as DeliveryAttachment;
     } catch { /* a new socket has no attachment */ }
     return { resumed: false, symbols: {} };
   }
