@@ -22,7 +22,6 @@ import {
   tickEventId,
   type FeedStatus,
   type MarketStateValue,
-  type ResumePlan,
   type SymbolName,
 } from "./protocol";
 
