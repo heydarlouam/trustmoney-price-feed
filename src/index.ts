@@ -14,7 +14,6 @@ import {
   marketStateFrame,
   parseClientFrame,
   protocolErrorFrame,
-  recoveryRequiredFrame,
   replayCompleteFrame,
   resumeRequiredFrame,
   resumeStateFrame,
@@ -29,7 +28,7 @@ import {
 const BIQUOTE_HUB = "wss://biquote.io/hubs/tick";
 const SIGNALR_SEPARATOR = "\x1e";
 
-// The alarm is a watchdog, reconnect trigger and authoritative market-state poll.
+// In-memory watchdog cadence for upstream heartbeat and authoritative market-state polling.
 const SWEEP_INTERVAL_MS = 15 * 1000;
 const BIQUOTE_API = "https://biquote.io/api";
 const MINIMUM_DOWNSTREAM_TOKEN_LENGTH = 32;
