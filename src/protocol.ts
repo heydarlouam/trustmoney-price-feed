@@ -186,6 +186,26 @@ export interface ResumePlan {
   replayTo: number;
 }
 
+/** Build the empty-replay resume used by the memory-only live Worker. */
+export function memoryResumePlan(
+  symbol: SymbolName,
+  cursor: ResumeCursor | null,
+  streamEpoch: number,
+): ResumePlan {
+  const sequence = cursor?.sequence ?? 0;
+  return {
+    symbol,
+    acknowledgedSequence: sequence,
+    highWatermark: sequence,
+    earliestRetainedSequence: sequence + 1,
+    streamEpoch: Math.max(1, streamEpoch),
+    recoveryRequired: false,
+    recoveryReason: null,
+    replayFrom: sequence + 1,
+    replayTo: sequence,
+  };
+}
+
 /**
  * Decide what to announce and what to replay for one symbol.
  *
