@@ -1,0 +1,9 @@
+# Copy to .dev.vars (git-ignored) and fill with development-only values.
+# In production set both with `wrangler secret put`; never commit real values.
+
+# Bearer token required by GET /ws. Must be >= 32 characters and must equal the
+# Engine's TM_PRICE_FEED_TOKEN.
+PRICE_FEED_TOKEN=
+
+# Token for POST /admin/test-disconnect and POST /admin/clear-recovery.
+TEST_TOKEN=
