@@ -524,6 +524,9 @@ export class PriceHub extends DurableObject<Env> {
         source: PROTOCOL_PROVIDER,
         checkedAt,
       };
+      if (marketState !== "open") {
+        this.queuedLatestBySymbol.delete(symbol);
+      }
       const cached = this.latestPrices[symbol];
       if (cached) cached.marketState = marketState;
       if (marketState === "closed" && result.status === "fulfilled") {
