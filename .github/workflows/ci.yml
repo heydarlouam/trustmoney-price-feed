@@ -26,3 +26,36 @@ jobs:
         run: npm test
       - name: Run TypeScript checks
         run: npm run typecheck
+      - name: Build the Worker bundle
+        run: npx wrangler deploy --dry-run --outdir dist-dry-run
+
+  engine-contract:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out Price Worker
+        uses: actions/checkout@v4
+      - name: Check out Engine (public)
+        uses: actions/checkout@v4
+        with:
+          repository: heydarlouam/trustmoney_engine_v3
+          ref: main
+          path: engine
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Engine package
+        working-directory: engine
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+      - name: Emit frames from the real Worker builders
+        run: node --experimental-strip-types conformance/emit_frames.ts frames.json
+      - name: Validate frames with the real Engine parser
+        working-directory: engine
+        run: python conformance/check_engine.py ../frames.json
+
