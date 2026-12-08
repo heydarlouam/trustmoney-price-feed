@@ -713,7 +713,7 @@ export class PriceHub extends DurableObject<Env> {
       const cursor = cursors[symbol] ?? { sequence: 0, streamEpoch: 0 };
       this.sequenceBySymbol[symbol] = cursor.sequence;
 
-      const plan: ResumePlan = memoryResumePlan(
+      const plan = memoryResumePlan(
         symbol,
         cursor,
         this.streamEpoch,
