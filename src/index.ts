@@ -786,7 +786,8 @@ export default {
     if (
       url.pathname === "/health" ||
       url.pathname === "/ws" ||
-      url.pathname === "/admin/test-disconnect"
+      url.pathname === "/admin/test-disconnect" ||
+      url.pathname === "/admin/clear-recovery"
     ) {
       const id = env.PRICE_HUB.idFromName("trustmoney-main");
       const hub = env.PRICE_HUB.get(id);
