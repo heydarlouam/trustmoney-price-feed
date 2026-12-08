@@ -27,7 +27,7 @@ const now = new Date("2026-12-08T10:00:00.000Z").toISOString();
 const plan = planResume({
   symbol: "XAUUSD",
   cursor: { sequence: 0, streamEpoch: 0 },
-  highWatermark: 0,
+  highWatermark: 1,
   earliestRetainedSequence: 1,
   streamEpoch: 1,
   recoveryReason: null,
