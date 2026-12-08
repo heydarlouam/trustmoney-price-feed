@@ -1,199 +1,162 @@
 # trustmoney-price-feed
 
-TrustMoney real-time price distribution service.
-
-The Worker is the only price path between BiQuote and the Python Engine:
+TrustMoney real-time price distribution service. The Worker streams current
+BiQuote prices to the Python Engine; it is not a price-history store.
 
 ```text
-BiQuote SignalR (wss://biquote.io/hubs/tick)
-  └─ BiQuote REST GET https://biquote.io/api/{symbol}   (authoritative market state)
-       └─ Cloudflare Price Worker / Durable Object `PriceHub`
-            └─ Engine WebSocket client (protocol v1, ACK + resume + replay)
+BiQuote SignalR + REST
+        |
+        v
+Cloudflare Worker / Durable Object PriceHub
+        |
+        | authenticated WebSocket, protocol v1
+        v
+TrustMoney Python Engine
+        |
+        +-- durable tick acceptance and source cursor in Engine SQLite
 ```
 
-Supported symbols: `XAUUSD`, `XAGUSD`, `BTCUSD`, `ETHUSD`, `UKOIL`, `USOIL`,
-`US30`.
+Supported symbols: `XAUUSD`, `XAGUSD`, `BTCUSD`, `ETHUSD`, `UKOIL`,
+`USOIL`, `US30`.
 
-## Protocol v1 (Engine ⇄ Worker)
+## Storage and delivery model
 
-Wire contract: [`trustmoney_engine_v3/docs/ENGINE_PRICE_FEED_PROTOCOL_V1.md`](https://github.com/heydarlouam/trustmoney_engine_v3/blob/main/docs/ENGINE_PRICE_FEED_PROTOCOL_V1.md)
-and [`trustmoney_engine_v3/docs/INTEGRATION_CONTRACT_V1.md`](https://github.com/heydarlouam/trustmoney_engine_v3/blob/main/docs/INTEGRATION_CONTRACT_V1.md).
-`src/protocol.ts` is the single implementation of that contract in this
-repository; `tests/protocol.test.ts` pins every frame shape.
+The Worker is deliberately memory-only for price data. It does not write
+Durable Object SQLite rows, KV, or other persistent storage for:
+
+- live tick history or replay journals;
+- ACK cursors;
+- latest-price snapshots;
+- market-state snapshots.
+
+The Worker keeps only the latest quote per symbol, the current market state,
+the stream epoch, and bounded in-flight delivery state in memory. The Engine's
+SQLite database is the durable source cursor and acceptance record.
+
+The Worker supports one authoritative Engine WebSocket session. It keeps at
+most one unacknowledged event per symbol. While Engine SQLite commits that
+event, newer market ticks are coalesced to the latest quote in memory. After
+the matching ACK, the latest queued quote is sent. This bounds memory and
+prevents an unbounded downstream send queue.
+
+On every authenticated resume:
+
+1. the Engine sends its durable per-symbol `{sequence, streamEpoch}` cursors;
+2. the Worker chooses a stream epoch greater than the Engine's reported epoch;
+3. the Worker rebases its in-memory sequence counters to the Engine's committed
+   sequence values;
+4. the Worker sends `resume_state` and `replay_complete` with an empty replay
+   window;
+5. new live ticks are sent as `tick_event` frames and persisted by the Engine
+   before its ACK is returned.
+
+There is no Worker-side replay history. A tick that the Engine did not durably
+accept is not part of its committed cursor. On reconnect, the Worker starts
+from that cursor and sends fresh live ticks. If the Worker is evicted or
+restarted, its cache is rebuilt from BiQuote; the Engine must remain not-ready
+until fresh prices arrive for all seven symbols.
+
+## Protocol v1
+
+The wire contract remains compatible with
+[`trustmoney_engine_v3`](https://github.com/heydarlouam/trustmoney_engine_v3).
+`src/protocol.ts` defines the frames.
 
 ### Authentication and handshake
 
-- `GET /ws` requires `Authorization: Bearer <PRICE_FEED_TOKEN>`. The token must
-  be at least 32 characters. A missing/short configuration is answered with
-  HTTP 503 and no socket is upgraded; a wrong token is HTTP 401. The Worker
-  never opens an unauthenticated trading-consumer stream.
-- The first frame is a `connected` snapshot:
-  `{ type, service: "trustmoney-price-hub", provider: "BiQuote", protocolVersion: 1, feed, prices, marketStates, timestamp }`.
-  `feed` is always explicit; the Engine rejects a handshake without it.
-- `prices` is the retained last quote per symbol. Only entries with
-  `marketState: "closed"` are usable by the Engine, and only as valuation
-  marks — never as executable prices.
+- `GET /ws` requires `Authorization: Bearer <PRICE_FEED_TOKEN>`.
+- The token must be at least 32 characters. Missing/short configuration returns
+  HTTP 503; an incorrect token returns HTTP 401.
+- The first frame is a `connected` snapshot containing service, provider,
+  protocol version, feed status, in-memory prices, market states, and timestamp.
+- Only one Engine session is active. A new authenticated connection replaces
+  the previous session.
 
-### Durable journal, sequence, epoch
+### Live delivery
 
-Every accepted live tick is appended to the Durable Object SQLite journal
-**before** it is sent:
-
-| Table | Meaning |
-|---|---|
-| `price_tick_journal` | `(symbol, sequence)` → exact wire frame, `event_id`, `stream_epoch` |
-| `price_tick_cursor` | `next_sequence`, `acknowledged_sequence`, `stream_epoch` per symbol |
-| `price_tick_recovery` | terminal per-symbol continuity marker and reason |
-| `price_stream_epoch` | the current upstream stream epoch |
-
-- `sequence` is contiguous per symbol and starts at exactly **1**; the append
-  and its cursor increment commit in one synchronous transaction.
-- `streamEpoch` starts at 1 and increments on every new upstream SignalR
-  session; sequences continue across the epoch change, so continuity stays
-  provable.
-- `eventId` is `${streamEpoch}:${symbol}:${sequence}` — stable, ≤ 256 chars.
-- Retention is bounded (5 000 unacknowledged events per symbol). Exceeding it
-  blocks the symbol with `unacknowledged_retention_limit_reached` instead of
-  delivering a gap.
-
-### Delivery messages
+A live quote is delivered as:
 
 ```json
-{"type":"tick_event","protocolVersion":1,"eventId":"2:XAUUSD:41","sequence":41,
- "streamEpoch":2,"symbol":"XAUUSD","bid":2650.1,"ask":2650.5,"mid":2650.3,
- "timestamp":"2026-12-08T10:00:00.500Z","receivedAt":"2026-12-08T10:00:00.750Z",
- "source":"BiQuote","marketState":"open"}
+{
+  "type": "tick_event",
+  "protocolVersion": 1,
+  "eventId": "1700000000000:XAUUSD:41",
+  "sequence": 41,
+  "streamEpoch": 1700000000000,
+  "symbol": "XAUUSD",
+  "bid": 2650.1,
+  "ask": 2650.5,
+  "mid": 2650.3,
+  "timestamp": "2026-12-08T10:00:00.500Z",
+  "receivedAt": "2026-12-08T10:00:00.750Z",
+  "source": "BiQuote",
+  "marketState": "open"
+}
 ```
 
-```json
-{"type":"market_state","protocolVersion":1,"symbol":"XAUUSD","marketState":"closed",
- "source":"BiQuote","checkedAt":"2026-12-08T10:00:00.000Z"}
-```
+The Engine ACKs only after its durable append succeeds. The Worker validates
+that ACK against the one in-flight event and confirms it with
+`ack_confirmed`. ACK state is never persisted by the Worker.
 
-```json
-{"type":"feed_status","protocolVersion":1,"feed":"disconnected","timestamp":"2026-12-08T10:00:00.000Z"}
-```
+### Resume
 
-`marketState` is `open`, `closed` or `unknown`. `unknown` means the REST read
-failed for that symbol; it is never converted into `closed`. The Engine must
-fail closed for execution on `unknown`.
+The Engine sends a `resume` frame with all seven durable source cursors. For
+each symbol the Worker responds with:
 
-### Resume, replay and ACK
+- `resume_state`: `acknowledgedSequence` and `highWatermark` equal the
+  Engine's committed sequence; `earliestRetainedSequence` is one greater;
+- `replay_complete`: echoes the exact watermark and stream epoch.
 
-The Engine sends, after each handshake or `resume_required`:
+No retained tick frames are sent. After all seven symbols are resumed, live
+`tick_event` frames are delivered.
 
-```json
-{"type":"resume","protocolVersion":1,
- "cursors":{"XAUUSD":{"sequence":40,"streamEpoch":2}, "...":{"sequence":0,"streamEpoch":0}}}
-```
+## Market-state authority
 
-For each of the seven symbols the Worker answers with `resume_state` →
-retained `tick_event` frames → `replay_complete`:
+Market open/closed status is not inferred from tick age.
 
-```json
-{"type":"resume_state","protocolVersion":1,"symbol":"XAUUSD",
- "acknowledgedSequence":40,"highWatermark":48,"earliestRetainedSequence":41,
- "streamEpoch":2,"recoveryRequired":false}
-{"type":"replay_complete","protocolVersion":1,"symbol":"XAUUSD",
- "highWatermark":48,"streamEpoch":2,"recoveryRequired":false}
-```
-
-- `acknowledgedSequence` is `min(engineSequence, highWatermark)`; it is never
-  announced ahead of the watermark.
-- `replay_complete` echoes the exact `highWatermark`/`streamEpoch` from
-  `resume_state`; the Engine rejects a mismatch.
-- The Worker sends live ticks to a socket only after its full resume has been
-  answered. Nothing is lost meanwhile: the journal is the source of truth.
-- The Engine ACKs each durable append with
-  `{"type":"ack","protocolVersion":1,"symbol","sequence","streamEpoch","eventId"}`.
-  A matching ACK advances `acknowledged_sequence`, prunes the acknowledged
-  prefix and is confirmed with `ack_confirmed`. An ACK whose identity does not
-  match a retained row changes nothing.
-- `resume_required` is broadcast whenever a new upstream session starts or a
-  Durable Object hibernation lost in-memory socket state, so the Engine
-  re-resumes instead of the Worker guessing what was authorized.
-
-### Fail-closed recovery
-
-A tick that was never received cannot be invented. Therefore:
-
-- A live upstream session that is **lost** (`live`/`subscribed` → any unhealthy
-  state) marks every symbol with journal history as
-  `recoveryRequired: true` with reason `upstream_feed_disconnected`, broadcasts
-  `recovery_required` for it, and stops advancing that symbol's sequence.
-  Symbols without history are untouched.
-- The Engine reports those symbols as requiring recovery, and it will reject a
-  `tick_event` for such a symbol, so continuing to send one would tear the
-  connection down. Fail closed is the only correct behaviour here.
-- A cold start (deploy, eviction, hibernation) is **not** a gap: the journal is
-  durable and contiguous, so a restart does not mark recovery.
-- The operational exit is `POST /admin/clear-recovery` with the `x-test-token`
-  header after an operator has verified the gap (or explicitly accepted it).
-  It clears the markers and broadcasts `resume_required`; the next resume
-  reports `recoveryRequired: false`, replays the retained window, and the
-  Engine's own recovery handoff clears its per-symbol marker.
-- `resume_state` also reports `recoveryRequired: true` when continuity cannot be
-  proven even without a marker: retention gap, Worker journal behind the Engine
-  cursor, or Engine stream epoch ahead of the Worker epoch.
-
-Runbook: [`docs/OPERATIONS.md`](docs/OPERATIONS.md).
-
-## Upstream market-state authority
-
-Market open/closed status is **not inferred from tick age**. The Durable Object
-polls `GET https://biquote.io/api/{symbol}` for each symbol and consumes its
-`marketState` field. A per-symbol failure is isolated as `unknown`.
-
-Refreshes run only while the upstream SignalR session is `subscribed` or
-`live`; while it is connecting, handshaking, disconnected or errored, every
-symbol is invalidated to `unknown` and no market-state event is emitted. A
-reconnect refreshes all seven states immediately instead of waiting for the
-next alarm. A SignalR tick is accepted only when the feed is healthy **and**
-the authoritative REST state for that symbol is `open`; a tick can never reopen
-a symbol reported `closed`/`unknown`. A fresh accepted tick moves the feed to
-`live`.
+- BiQuote SignalR supplies live ticks.
+- BiQuote REST `GET https://biquote.io/api/{symbol}` is authoritative for
+  market state.
+- The Worker refreshes market state every 15 seconds while SignalR is healthy.
+- A tick is accepted only when the feed is healthy and the REST state is
+  `open`.
+- A REST failure becomes `unknown`, never `closed`.
+- On upstream disconnect, all symbols become `unknown`; the Engine must not
+  trade from stale prices.
+- When the upstream feed reconnects, the Engine resumes and readiness returns
+  only after fresh prices arrive.
 
 ## Endpoints
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
-| `GET` | `/health` | none | feed, protocol version, epoch, journal and market-state snapshot |
-| `GET` | `/ws` | `Authorization: Bearer <PRICE_FEED_TOKEN>` | protocol-v1 downstream stream |
-| `POST` | `/admin/test-disconnect` | `x-test-token` | controlled upstream reconnect test |
-| `POST` | `/admin/clear-recovery` | `x-test-token` | clear per-symbol recovery markers, force resume |
+| GET | `/health` | none | feed, client, symbol coverage, and delivery mode |
+| GET | `/ws` | Bearer `PRICE_FEED_TOKEN` | authenticated Engine WebSocket |
+| POST | `/admin/test-disconnect` | `x-test-token` | controlled upstream reconnect test |
+| POST | `/admin/clear-recovery` | none | retired; returns HTTP 410 |
 
-## Local development
+A healthy `/health` response proves only that the handler responds. It does not
+prove all seven symbols are fresh or that the Engine is ready.
+
+## Configuration
+
+Cloudflare bindings:
+
+- Durable Object namespace: `PRICE_HUB` → `PriceHub`
+- Secret: `PRICE_FEED_TOKEN` (must match Engine `TM_PRICE_FEED_TOKEN`)
+- Secret: `TEST_TOKEN` (admin test endpoint only)
+
+Never place the Supabase service-role key in this Worker.
+
+## Local development and checks
 
 ```bash
 npm install
-cp .dev.vars.example .dev.vars   # set real development values locally only
+cp .dev.vars.example .dev.vars
+npm test
+npm run typecheck
+npx wrangler deploy --dry-run
 npm run dev
 ```
 
-Checks (the same two commands CI runs):
-
-```bash
-npm run typecheck
-npm test
-```
-
-`PRICE_FEED_TOKEN` and `TEST_TOKEN` are secrets: set them with
-`wrangler secret put` (or `.dev.vars` locally). They are never committed, never
-logged, and never echoed by `/health`.
-
-## Deployment order
-
-1. `wrangler secret put PRICE_FEED_TOKEN` (≥ 32 chars, equal to the Engine's
-   `TM_PRICE_FEED_TOKEN`).
-2. `npm run typecheck && npm test && npx wrangler deploy --dry-run`.
-3. `wrangler deploy`.
-4. Verify `/health`: `protocolVersion: 1`, `feed: subscribed|live`, seven
-   symbols.
-5. Start the Engine with `TM_PRICE_FEED_TOKEN` and `TM_PRICE_FEED_WS_URL`; it
-   must reach `is_protocol_ready` (resume + replay for all seven symbols).
-6. Run the end-to-end acceptance in
-   [`docs/OPERATIONS.md`](docs/OPERATIONS.md#5-acceptance-test-plan).
-
-The Engine and the Worker must be deployed as a compatible pair: the Engine's
-protocol-v1 client rejects a Worker that does not announce
-`protocolVersion: 1`.
+Live acceptance is documented in [docs/OPERATIONS.md](docs/OPERATIONS.md).

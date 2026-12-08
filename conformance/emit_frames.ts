@@ -13,6 +13,7 @@ import {
   connectedFrame,
   feedStatusFrame,
   marketStateFrame,
+  memoryResumePlan,
   planResume,
   recoveryRequiredFrame,
   replayCompleteFrame,
@@ -32,6 +33,12 @@ const plan = planResume({
   streamEpoch: 1,
   recoveryReason: null,
 });
+
+const memoryPlan = memoryResumePlan(
+  "XAUUSD",
+  { sequence: 0, streamEpoch: 0 },
+  1,
+);
 
 const frames = {
   connected: connectedFrame({
@@ -67,6 +74,8 @@ const frames = {
     timestamp: now,
   }),
   resume_state: resumeStateFrame(plan),
+  memory_resume_state: resumeStateFrame(memoryPlan),
+  memory_replay_complete: replayCompleteFrame(memoryPlan),
   tick_event: tickEventFrame({
     symbol: "XAUUSD",
     eventId: tickEventId("XAUUSD", 1, 1),

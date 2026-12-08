@@ -15,6 +15,7 @@ import {
   connectedFrame,
   feedStatusFrame,
   marketStateFrame,
+  memoryResumePlan,
   parseClientFrame,
   planResume,
   protocolErrorFrame,
@@ -67,6 +68,22 @@ test("a first-use symbol announces an empty, non-recovering resume", () => {
   assert.equal(plan.recoveryRequired, false);
   assert.equal(plan.recoveryReason, null);
   assert.ok(plan.replayFrom > plan.replayTo);
+});
+
+test("memory-only resume rebases exactly to the Engine durable cursor", () => {
+  const plan = memoryResumePlan(
+    "XAUUSD",
+    { sequence: 87, streamEpoch: 12 },
+    13,
+  );
+  assert.equal(plan.acknowledgedSequence, 87);
+  assert.equal(plan.highWatermark, 87);
+  assert.equal(plan.earliestRetainedSequence, 88);
+  assert.equal(plan.streamEpoch, 13);
+  assert.equal(plan.recoveryRequired, false);
+  assert.equal(plan.recoveryReason, null);
+  assert.equal(plan.replayFrom, 88);
+  assert.equal(plan.replayTo, 87);
 });
 
 test("a fully caught-up cursor replays nothing", () => {

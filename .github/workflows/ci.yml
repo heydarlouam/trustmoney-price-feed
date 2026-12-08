@@ -58,4 +58,7 @@ jobs:
       - name: Validate frames with the real Engine parser
         working-directory: engine
         run: python conformance/check_engine.py ../frames.json
+      - name: Validate memory-only resume semantics
+        working-directory: engine
+        run: python ../conformance/check_memory_resume.py ../frames.json
 
