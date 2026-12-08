@@ -37,6 +37,11 @@ The protocol remains v1. The Engine sends its durable per-symbol
 4. sends subsequent live ticks as `tick_event` frames;
 5. treats Engine ACKs as delivery receipts only; no ACK state is written.
 
+For backpressure, the Worker keeps at most one unacknowledged event per symbol.
+Newer ticks received while that event is being committed are coalesced to the
+latest quote in memory and sent after the matching ACK. This bounds memory and
+prevents an unbounded WebSocket send queue without persisting price history.
+
 There is intentionally no replay window. A tick that the Engine did not durably
 accept is not part of its cursor and is not considered delivered. On reconnect,
 the next sequence is derived from the Engine's last committed cursor. The Engine
