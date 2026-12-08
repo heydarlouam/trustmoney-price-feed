@@ -144,12 +144,25 @@ export class TickJournal {
     };
   }
 
+  /**
+   * Highest sequence ever assigned to this symbol.
+   *
+   * Pruning deletes acknowledged rows, so `MAX(sequence)` alone collapses to
+   * zero once the Engine has ACKed everything. The watermark must not move
+   * backwards: the Engine compares its durable cursor against it on resume (a
+   * zero watermark looks like "the Engine is ahead of the journal") and
+   * `markUpstreamDiscontinuity` uses `hasHistory` to decide whether a lost
+   * upstream session can have hidden ticks. The cursor row survives pruning, so
+   * `next_sequence - 1` is the durable floor for the watermark.
+   */
   highWatermark(symbol: string): number {
     const row = this.sql(
       `SELECT MAX(sequence) AS highest FROM price_tick_journal WHERE symbol = ?`,
       symbol,
     ).toArray()[0];
-    return Math.max(0, asInteger(row?.highest, 0));
+    const retained = Math.max(0, asInteger(row?.highest, 0));
+    const assigned = Math.max(0, this.cursor(symbol).nextSequence - 1);
+    return Math.max(retained, assigned);
   }
 
   hasHistory(symbol: string): boolean {
