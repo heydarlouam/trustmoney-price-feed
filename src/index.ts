@@ -101,6 +101,12 @@ export class PriceHub extends DurableObject<Env> {
   private downstreamToken: string;
 
   private readonly socketStates = new Map<WebSocket, SocketState>();
+  private readonly pendingBySymbol = new Map<SymbolName, {
+    sequence: number;
+    streamEpoch: number;
+    eventId: string;
+  }>();
+  private readonly queuedLatestBySymbol = new Map<SymbolName, PriceTick>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -435,7 +441,7 @@ export class PriceHub extends DurableObject<Env> {
         ? rawMid
         : (bid + ask) / 2;
 
-    this.latestPrices[symbol] = {
+    const quote: PriceTick = {
       type: "tick",
       symbol,
       bid,
@@ -446,26 +452,44 @@ export class PriceHub extends DurableObject<Env> {
       source: PROTOCOL_PROVIDER,
       marketState: "open",
     };
+    this.latestPrices[symbol] = quote;
     this.lastTickAt = receivedAt;
     this.setFeedStatus("live");
 
-    // The Engine's SQLite cursor is the durable source of truth. The Worker
-    // assigns sequence numbers only in memory and re-bases them from that
-    // cursor on every authenticated resume.
+    const hasResumedClient = [...this.socketStates.values()].some(
+      (state) => state.resumed,
+    );
+    if (!hasResumedClient) return;
+
+    // Keep at most one unacknowledged tick per symbol. While Engine SQLite is
+    // committing it, coalesce newer market updates to the latest quote only.
+    if (this.pendingBySymbol.has(symbol)) {
+      this.queuedLatestBySymbol.set(symbol, quote);
+      return;
+    }
+    this.sendTickEvent(symbol, quote);
+  }
+
+  private sendTickEvent(symbol: SymbolName, quote: PriceTick): void {
     this.sequenceBySymbol[symbol] += 1;
     const sequence = this.sequenceBySymbol[symbol];
     const eventId = tickEventId(symbol, this.streamEpoch, sequence);
+    this.pendingBySymbol.set(symbol, {
+      sequence,
+      streamEpoch: this.streamEpoch,
+      eventId,
+    });
     this.broadcastToResumed(
       tickEventFrame({
         symbol,
         eventId,
         sequence,
         streamEpoch: this.streamEpoch,
-        bid,
-        ask,
-        mid,
-        timestamp,
-        receivedAt,
+        bid: quote.bid,
+        ask: quote.ask,
+        mid: quote.mid,
+        timestamp: quote.timestamp,
+        receivedAt: quote.receivedAt,
       }),
     );
   }
@@ -545,6 +569,8 @@ export class PriceHub extends DurableObject<Env> {
           checkedAt: timestamp,
         };
       }
+      this.pendingBySymbol.clear();
+      this.queuedLatestBySymbol.clear();
       this.broadcast(feedStatusFrame(status, timestamp));
       // No tick, resume_state or replay_complete may follow a discontinuation
       // until a new resume is requested by the Engine.
@@ -664,6 +690,8 @@ export class PriceHub extends DurableObject<Env> {
     cursors: Record<string, { sequence: number; streamEpoch: number }>,
   ): void {
     state.resumed = false;
+    this.pendingBySymbol.clear();
+    this.queuedLatestBySymbol.clear();
 
     const highestEngineEpoch = Math.max(
       0,
@@ -704,6 +732,16 @@ export class PriceHub extends DurableObject<Env> {
   ): void {
     // ACK is a delivery receipt only. Durable acceptance already happened in
     // Engine SQLite; the Worker intentionally stores no tick or ACK history.
+    const pending = this.pendingBySymbol.get(frame.symbol);
+    if (
+      !pending ||
+      pending.sequence !== frame.sequence ||
+      pending.streamEpoch !== frame.streamEpoch ||
+      pending.eventId !== frame.eventId
+    ) {
+      return;
+    }
+    this.pendingBySymbol.delete(frame.symbol);
     this.sendFrame(
       socket,
       ackConfirmedFrame({
@@ -713,6 +751,17 @@ export class PriceHub extends DurableObject<Env> {
         eventId: frame.eventId,
       }),
     );
+
+    const queued = this.queuedLatestBySymbol.get(frame.symbol);
+    this.queuedLatestBySymbol.delete(frame.symbol);
+    if (
+      queued &&
+      this.socketStates.get(socket)?.resumed === true &&
+      isHealthyFeedStatus(this.feedStatus) &&
+      queued.marketState === "open"
+    ) {
+      this.sendTickEvent(frame.symbol, queued);
+    }
   }
 
   async webSocketClose(
