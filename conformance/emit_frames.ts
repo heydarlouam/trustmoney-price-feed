@@ -26,10 +26,10 @@ const now = new Date("2026-12-08T10:00:00.000Z").toISOString();
 
 const plan = planResume({
   symbol: "XAUUSD",
-  cursor: { sequence: 1, streamEpoch: 1 },
-  highWatermark: 1,
-  earliestRetainedSequence: 2,
-  streamEpoch: 2,
+  cursor: { sequence: 0, streamEpoch: 0 },
+  highWatermark: 0,
+  earliestRetainedSequence: 1,
+  streamEpoch: 1,
   recoveryReason: null,
 });
 
@@ -69,9 +69,9 @@ const frames = {
   resume_state: resumeStateFrame(plan),
   tick_event: tickEventFrame({
     symbol: "XAUUSD",
-    eventId: tickEventId("XAUUSD", 2, 2),
-    sequence: 2,
-    streamEpoch: 2,
+    eventId: tickEventId("XAUUSD", 1, 1),
+    sequence: 1,
+    streamEpoch: 1,
     bid: 2650.1,
     ask: 2650.5,
     mid: 2650.3,
@@ -90,9 +90,9 @@ const frames = {
   resume_required: resumeRequiredFrame(),
   ack_confirmed: ackConfirmedFrame({
     symbol: "XAUUSD",
-    sequence: 2,
-    streamEpoch: 2,
-    eventId: "2:XAUUSD:2",
+    sequence: 1,
+    streamEpoch: 1,
+    eventId: "1:XAUUSD:1",
   }),
 };
 
