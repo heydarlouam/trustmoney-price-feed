@@ -1,25 +1,12 @@
 /**
+/**
  * TrustMoney Price Worker — downstream protocol v1.
  *
- * This module is the single definition of the frames exchanged between the
- * Cloudflare Price Hub and the Python Engine. It mirrors, field for field, the
- * strict client parser in `trustmoney_engine_v3`
- * (`src/trustmoney_engine/marketdata/price_feed.py`). A change here without the
- * matching Engine change is a correctness bug, not a style choice.
- *
- * Wire rules that the Engine enforces and this module must never break:
- *  - the first frame of a connection is a `connected` handshake carrying
- *    `protocolVersion: 1`, `service`, `provider` and an explicit `feed` status;
- *  - no `tick_event`, `resume_state` or `replay_complete` is emitted while the
- *    upstream feed is unhealthy (`connecting`, `handshaking`, `disconnected`,
- *    `error`);
- *  - a tick is delivered as `tick_event` with a stable `eventId`, a contiguous
- *    per-symbol `sequence` starting at 1 and a `streamEpoch >= 1`;
- *  - every tick must be acknowledged (durably appended by the Engine) before a
- *    later sequence may be delivered;
- *  - a resume answers with `resume_state` -> retained `tick_event`s ->
- *    `replay_complete` for each symbol, and `replay_complete` echoes the exact
- *    `highWatermark`/`streamEpoch` announced in `resume_state`.
+ * The Engine owns durable tick acceptance and per-symbol source cursors in its
+ * SQLite database. The Worker is intentionally memory-only: it does not retain
+ * tick history or ACK state. On resume it rebases its in-memory sequence to the
+ * Engine's committed cursor and announces an empty replay window. Subsequent
+ * live ticks are persisted by the Engine before it sends its delivery ACK.
  *
  * The module deliberately has no imports so it can be executed directly by the
  * Node test runner with type stripping.
