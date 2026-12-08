@@ -1,15 +1,10 @@
 import { DurableObject } from "cloudflare:workers";
 import { parseBiQuoteMarketState } from "./market_state";
 import { canAcceptLiveTick, effectiveMarketState } from "./feed_status";
-import { TickJournal } from "./journal";
 import {
   PROTOCOL_PROVIDER,
   PROTOCOL_SERVICE,
   PROTOCOL_VERSION,
-  RECOVERY_REASON_APPEND_FAILED,
-  RECOVERY_REASON_JOURNAL_UNAVAILABLE,
-  RECOVERY_REASON_RETENTION_LIMIT,
-  RECOVERY_REASON_UPSTREAM_DISCONNECTED,
   SYMBOLS,
   ackConfirmedFrame,
   connectedFrame,
@@ -18,7 +13,6 @@ import {
   isSymbol,
   marketStateFrame,
   parseClientFrame,
-  planResume,
   protocolErrorFrame,
   recoveryRequiredFrame,
   replayCompleteFrame,
@@ -28,6 +22,7 @@ import {
   tickEventId,
   type FeedStatus,
   type MarketStateValue,
+  type ResumePlan,
   type SymbolName,
 } from "./protocol";
 
@@ -97,55 +92,27 @@ export class PriceHub extends DurableObject<Env> {
   private reconnectScheduled = false;
 
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
-  private lastPersistAt = 0;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private streamEpoch = Date.now();
+  private readonly sequenceBySymbol = Object.fromEntries(
+    SYMBOLS.map((symbol) => [symbol, 0]),
+  ) as Record<SymbolName, number>;
 
   private testToken: string | undefined;
   private downstreamToken: string;
 
-  private readonly journal: TickJournal;
   private readonly socketStates = new Map<WebSocket, SocketState>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-
     this.testToken = env.TEST_TOKEN;
     this.downstreamToken = (env.PRICE_FEED_TOKEN ?? "").trim();
-
-    const storage = ctx.storage as unknown as {
-      sql: {
-        exec: (
-          query: string,
-          ...bindings: unknown[]
-        ) => { toArray(): Record<string, unknown>[] };
-      };
-      transactionSync?: <T>(closure: () => T) => T;
-    };
-
-    this.journal = new TickJournal(
-      (query, ...bindings) => storage.sql.exec(query, ...bindings),
-      storage.transactionSync === undefined
-        ? (closure) => closure()
-        : (closure) => storage.transactionSync!(closure),
-    );
-
-    ctx.blockConcurrencyWhile(async () => {
-      this.latestPrices =
-        (await ctx.storage.get<Record<string, PriceTick>>("latestPrices")) ?? {};
-      this.marketStates =
-        (await ctx.storage.get<Record<string, MarketStateRecord>>(
-          "marketStates",
-        )) ?? {};
-    });
   }
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
 
     this.ensureFeedConnected();
-
-    if ((await this.ctx.storage.getAlarm()) === null) {
-      await this.ctx.storage.setAlarm(Date.now() + SWEEP_INTERVAL_MS);
-    }
 
     if (url.pathname === "/admin/test-disconnect") {
       if (request.method !== "POST") {
@@ -170,27 +137,11 @@ export class PriceHub extends DurableObject<Env> {
       });
     }
 
-    // Operational recovery exit. Continuity across a lost upstream session is
-    // never assumed: an operator verifies the gap (or accepts it) and clears the
-    // per-symbol marker, after which the next resume replays the retained window
-    // and the Engine's own RECOVERY_REQUIRED marker is cleared by the handoff.
     if (url.pathname === "/admin/clear-recovery") {
-      if (request.method !== "POST") {
-        return new Response("Method Not Allowed", { status: 405 });
-      }
-      if (!this.adminTokenAccepted(request)) {
-        return new Response("Unauthorized", { status: 401 });
-      }
-      this.journal.clearRecovery();
-      for (const socket of this.ctx.getWebSockets()) {
-        const state = this.socketStates.get(socket);
-        if (state) state.resumed = false;
-        this.sendFrame(socket, resumeRequiredFrame());
-      }
-      return Response.json({
-        status: "recovery_cleared",
-        journal: this.journal.snapshot(),
-      });
+      return Response.json(
+        { error: "recovery_journal_disabled", mode: "memory_only" },
+        { status: 410 },
+      );
     }
 
     if (url.pathname === "/health") {
@@ -203,9 +154,8 @@ export class PriceHub extends DurableObject<Env> {
         clients: this.ctx.getWebSockets().length,
         symbols: Object.keys(this.latestPrices).length,
         lastTickAt: this.lastTickAt,
-        streamEpoch: this.journal.currentEpoch(),
-        recovery: this.journal.recoveryReasons(),
-        journal: this.journal.snapshot(),
+        streamEpoch: this.streamEpoch,
+        deliveryMode: "memory_only",
         marketStates: Object.fromEntries(
           SYMBOLS.map((symbol) => [
             symbol,
@@ -226,6 +176,17 @@ export class PriceHub extends DurableObject<Env> {
       if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
         return new Response("WebSocket required", { status: 426 });
       }
+
+      // This service has one authoritative Engine consumer. Replacing a stale
+      // session avoids competing in-memory sequence cursors.
+      for (const existing of this.ctx.getWebSockets()) {
+        try {
+          existing.close(1012, "Engine session replaced");
+        } catch {
+          // Already closed.
+        }
+      }
+      this.socketStates.clear();
 
       const pair = new WebSocketPair();
       const client = pair[0];
@@ -422,21 +383,16 @@ export class PriceHub extends DurableObject<Env> {
       }) + SIGNALR_SEPARATOR,
     );
 
-    // A new upstream session is a new stream epoch. The durable journal keeps
-    // the per-symbol sequence contiguous across the epoch change, so the Engine
-    // can still prove continuity.
-    try {
-      this.journal.beginStream();
-    } catch {
-      // An unavailable journal is handled by the per-tick recovery gate.
-    }
-
     this.setFeedStatus("subscribed");
     // Revalidate all symbols immediately after subscription so clients do not
     // wait for the next watchdog alarm after a reconnect.
     void this.refreshMarketStates();
     this.reconnectAttempt = 0;
     this.reconnectScheduled = false;
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
 
     this.startHeartbeat();
   }
@@ -459,8 +415,6 @@ export class PriceHub extends DurableObject<Env> {
       return;
     }
 
-    // REST market state is authoritative. A SignalR tick must never reopen a
-    // symbol that BiQuote reports closed or whose state is still unknown.
     if (
       !canAcceptLiveTick(
         this.feedStatus,
@@ -469,10 +423,6 @@ export class PriceHub extends DurableObject<Env> {
     ) {
       return;
     }
-
-    // A symbol with an unproven continuity gap must not advance its source
-    // sequence. The Engine would reject the event and tear down the connection.
-    if (this.isSymbolBlocked(symbol)) return;
 
     const receivedAt = new Date().toISOString();
     const rawTimestamp =
@@ -485,16 +435,6 @@ export class PriceHub extends DurableObject<Env> {
       Number.isFinite(rawMid) && rawMid >= bid && rawMid <= ask
         ? rawMid
         : (bid + ask) / 2;
-
-    const appended = this.appendTick({
-      symbol,
-      bid,
-      ask,
-      mid,
-      timestamp,
-      receivedAt,
-    });
-    if (appended === null) return;
 
     this.latestPrices[symbol] = {
       type: "tick",
@@ -509,66 +449,26 @@ export class PriceHub extends DurableObject<Env> {
     };
     this.lastTickAt = receivedAt;
     this.setFeedStatus("live");
-    this.broadcastToResumed(appended);
-    this.persistPricesIfDue();
-  }
 
-  private isSymbolBlocked(symbol: SymbolName): boolean {
-    try {
-      return this.journal.recoveryReason(symbol) !== null;
-    } catch {
-      return true;
-    }
-  }
-
-  private appendTick(input: {
-    symbol: SymbolName;
-    bid: number;
-    ask: number;
-    mid: number;
-    timestamp: string;
-    receivedAt: string;
-  }): string | null {
-    try {
-      const result = this.journal.append({
-        symbol: input.symbol,
-        build: (sequence, streamEpoch) => {
-          const eventId = tickEventId(input.symbol, streamEpoch, sequence);
-          return {
-            eventId,
-            frame: tickEventFrame({
-              symbol: input.symbol,
-              eventId,
-              sequence,
-              streamEpoch,
-              bid: input.bid,
-              ask: input.ask,
-              mid: input.mid,
-              timestamp: input.timestamp,
-              receivedAt: input.receivedAt,
-            }),
-          };
-        },
-      });
-      if (result === null) {
-        this.markSymbolRecovery(input.symbol, RECOVERY_REASON_RETENTION_LIMIT);
-        return null;
-      }
-      return result.frame;
-    } catch {
-      this.markSymbolRecovery(input.symbol, RECOVERY_REASON_APPEND_FAILED);
-      return null;
-    }
-  }
-
-  private markSymbolRecovery(symbol: SymbolName, reason: string): void {
-    try {
-      this.journal.markRecovery(symbol, reason);
-    } catch {
-      // If the marker itself cannot be persisted the tick is still dropped,
-      // which is the fail-closed behaviour.
-    }
-    this.broadcast(recoveryRequiredFrame(symbol, reason));
+    // The Engine's SQLite cursor is the durable source of truth. The Worker
+    // assigns sequence numbers only in memory and re-bases them from that
+    // cursor on every authenticated resume.
+    this.sequenceBySymbol[symbol] += 1;
+    const sequence = this.sequenceBySymbol[symbol];
+    const eventId = tickEventId(symbol, this.streamEpoch, sequence);
+    this.broadcastToResumed(
+      tickEventFrame({
+        symbol,
+        eventId,
+        sequence,
+        streamEpoch: this.streamEpoch,
+        bid,
+        ask,
+        mid,
+        timestamp,
+        receivedAt,
+      }),
+    );
   }
 
   // BiQuote REST marketState is authoritative only while SignalR is healthy.
@@ -628,14 +528,6 @@ export class PriceHub extends DurableObject<Env> {
       }
     });
 
-    try {
-      await Promise.all([
-        this.ctx.storage.put("marketStates", this.marketStates),
-        this.ctx.storage.put("latestPrices", this.latestPrices),
-      ]);
-    } catch {
-      // A storage error must not terminate market-state polling.
-    }
   }
 
   private setFeedStatus(status: FeedStatus): void {
@@ -661,9 +553,6 @@ export class PriceHub extends DurableObject<Env> {
         const state = this.socketStates.get(socket);
         if (state) state.resumed = false;
       }
-      // Only an established session that is lost can hide ticks. A cold start
-      // reconnects through a durable, contiguous journal and is not a gap.
-      if (previousHealthy) this.markUpstreamDiscontinuity();
       return;
     }
 
@@ -673,23 +562,6 @@ export class PriceHub extends DurableObject<Env> {
         const state = this.socketStates.get(socket);
         if (state) state.resumed = false;
         this.sendFrame(socket, resumeRequiredFrame());
-      }
-    }
-  }
-
-  private markUpstreamDiscontinuity(): void {
-    for (const symbol of SYMBOLS) {
-      try {
-        if (!this.journal.hasHistory(symbol)) continue;
-        if (this.journal.recoveryReason(symbol) !== null) continue;
-        this.journal.markRecovery(symbol, RECOVERY_REASON_UPSTREAM_DISCONNECTED);
-        this.broadcast(
-          recoveryRequiredFrame(symbol, RECOVERY_REASON_UPSTREAM_DISCONNECTED),
-        );
-      } catch {
-        this.broadcast(
-          recoveryRequiredFrame(symbol, RECOVERY_REASON_JOURNAL_UNAVAILABLE),
-        );
       }
     }
   }
@@ -720,22 +592,6 @@ export class PriceHub extends DurableObject<Env> {
     }
   }
 
-  private persistPricesIfDue(): void {
-    const now = Date.now();
-    if (now - this.lastPersistAt < 5000) return;
-    this.lastPersistAt = now;
-
-    const snapshot = { ...this.latestPrices };
-    const marketStates = { ...this.marketStates };
-
-    void Promise.all([
-      this.ctx.storage.put("latestPrices", snapshot),
-      this.ctx.storage.put("marketStates", marketStates),
-    ]).catch(() => {
-      this.lastPersistAt = 0;
-    });
-  }
-
   private startHeartbeat(): void {
     this.stopHeartbeat();
     this.heartbeatTimer = setInterval(() => {
@@ -746,6 +602,7 @@ export class PriceHub extends DurableObject<Env> {
       } catch {
         socket.close(1011, "Heartbeat failed");
       }
+      void this.refreshMarketStates();
     }, 15000);
   }
 
@@ -759,37 +616,17 @@ export class PriceHub extends DurableObject<Env> {
   private scheduleReconnect(): void {
     if (this.reconnectScheduled) return;
 
-    // Capped at the sweep interval so market-state sweeps never stall
-    // for long while the upstream feed is down.
     const delay = Math.min(
       5000 * Math.pow(2, this.reconnectAttempt),
       SWEEP_INTERVAL_MS,
     );
-
     this.reconnectAttempt++;
     this.reconnectScheduled = true;
-    void this.ctx.storage.setAlarm(Date.now() + delay);
-  }
-
-  // Alarm = watchdog + reconnect + market-state sweep.
-  // Unlike setInterval, it fires even after the object was evicted.
-  async alarm(): Promise<void> {
-    this.reconnectScheduled = false;
-    this.ensureFeedConnected();
-    await this.refreshMarketStates();
-
-    try {
-      await Promise.all([
-        this.ctx.storage.put("latestPrices", this.latestPrices),
-        this.ctx.storage.put("marketStates", this.marketStates),
-      ]);
-    } catch {
-      // Persistence failure must never stop the alarm chain.
-    }
-
-    if (!this.reconnectScheduled) {
-      await this.ctx.storage.setAlarm(Date.now() + SWEEP_INTERVAL_MS);
-    }
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectScheduled = false;
+      this.reconnectTimer = null;
+      this.ensureFeedConnected();
+    }, delay);
   }
 
   async webSocketMessage(
@@ -828,46 +665,29 @@ export class PriceHub extends DurableObject<Env> {
     cursors: Record<string, { sequence: number; streamEpoch: number }>,
   ): void {
     state.resumed = false;
-    const streamEpoch = this.journal.currentEpoch();
+
+    const highestEngineEpoch = Math.max(
+      0,
+      ...Object.values(cursors).map((cursor) => cursor.streamEpoch),
+    );
+    this.streamEpoch = Math.max(this.streamEpoch, highestEngineEpoch + 1);
 
     for (const symbol of SYMBOLS) {
-      let highWatermark = 0;
-      let earliestRetainedSequence = 1;
-      let recoveryReason: string | null = null;
-      try {
-        highWatermark = this.journal.highWatermark(symbol);
-        earliestRetainedSequence = this.journal.earliestRetained(symbol);
-        recoveryReason = this.journal.recoveryReason(symbol);
-      } catch {
-        recoveryReason = RECOVERY_REASON_JOURNAL_UNAVAILABLE;
-      }
+      const cursor = cursors[symbol] ?? { sequence: 0, streamEpoch: 0 };
+      this.sequenceBySymbol[symbol] = cursor.sequence;
 
-      const plan = planResume({
+      const plan: ResumePlan = {
         symbol,
-        cursor: cursors[symbol] ?? null,
-        highWatermark,
-        earliestRetainedSequence,
-        streamEpoch,
-        recoveryReason,
-      });
-
+        acknowledgedSequence: cursor.sequence,
+        highWatermark: cursor.sequence,
+        earliestRetainedSequence: cursor.sequence + 1,
+        streamEpoch: this.streamEpoch,
+        recoveryRequired: false,
+        recoveryReason: null,
+        replayFrom: cursor.sequence + 1,
+        replayTo: cursor.sequence,
+      };
       this.sendFrame(socket, resumeStateFrame(plan));
-      if (!plan.recoveryRequired) {
-        try {
-          for (const retained of this.journal.retainedFrames(
-            symbol,
-            plan.replayFrom,
-            plan.replayTo,
-          )) {
-            this.sendFrame(socket, retained);
-          }
-        } catch {
-          this.sendFrame(
-            socket,
-            protocolErrorFrame("tick_journal_unavailable", symbol),
-          );
-        }
-      }
       this.sendFrame(socket, replayCompleteFrame(plan));
     }
 
@@ -883,18 +703,8 @@ export class PriceHub extends DurableObject<Env> {
       eventId: string;
     },
   ): void {
-    let applied = false;
-    try {
-      applied = this.journal.recordAck(
-        frame.symbol,
-        frame.sequence,
-        frame.streamEpoch,
-        frame.eventId,
-      );
-    } catch {
-      return;
-    }
-    if (!applied) return;
+    // ACK is a delivery receipt only. Durable acceptance already happened in
+    // Engine SQLite; the Worker intentionally stores no tick or ACK history.
     this.sendFrame(
       socket,
       ackConfirmedFrame({
@@ -931,8 +741,7 @@ export default {
     if (
       url.pathname === "/health" ||
       url.pathname === "/ws" ||
-      url.pathname === "/admin/test-disconnect" ||
-      url.pathname === "/admin/clear-recovery"
+      url.pathname === "/admin/test-disconnect"
     ) {
       const id = env.PRICE_HUB.idFromName("trustmoney-main");
       const hub = env.PRICE_HUB.get(id);
