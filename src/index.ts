@@ -12,6 +12,7 @@ import {
   isHealthyFeedStatus,
   isSymbol,
   marketStateFrame,
+  memoryResumePlan,
   parseClientFrame,
   protocolErrorFrame,
   replayCompleteFrame,
@@ -706,17 +707,11 @@ export class PriceHub extends DurableObject<Env> {
       const cursor = cursors[symbol] ?? { sequence: 0, streamEpoch: 0 };
       this.sequenceBySymbol[symbol] = cursor.sequence;
 
-      const plan: ResumePlan = {
+      const plan: ResumePlan = memoryResumePlan(
         symbol,
-        acknowledgedSequence: cursor.sequence,
-        highWatermark: cursor.sequence,
-        earliestRetainedSequence: cursor.sequence + 1,
-        streamEpoch: this.streamEpoch,
-        recoveryRequired: false,
-        recoveryReason: null,
-        replayFrom: cursor.sequence + 1,
-        replayTo: cursor.sequence,
-      };
+        cursor,
+        this.streamEpoch,
+      );
       this.sendFrame(socket, resumeStateFrame(plan));
       this.sendFrame(socket, replayCompleteFrame(plan));
     }
