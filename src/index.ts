@@ -672,10 +672,12 @@ export class PriceHub extends DurableObject<Env> {
     let state = this.socketStates.get(socket);
     if (!state) {
       // In-memory socket state does not survive Durable Object hibernation.
-      // Ask for a fresh durable resume instead of guessing what was authorized.
+      // A resume frame itself is sufficient to rebuild the authorization state.
       state = { resumed: false };
       this.socketStates.set(socket, state);
-      this.sendFrame(socket, resumeRequiredFrame());
+      if (frame.type !== "resume") {
+        this.sendFrame(socket, resumeRequiredFrame());
+      }
     }
 
     if (frame.type === "resume") {
