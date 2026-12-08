@@ -661,6 +661,10 @@ export class PriceHub extends DurableObject<Env> {
     socket: WebSocket,
     message: string | ArrayBuffer,
   ): Promise<void> {
+    // A hibernated/restarted object can be woken by a downstream frame. Rebuild
+    // the upstream BiQuote session before accepting a new resume cursor.
+    this.ensureFeedConnected();
+
     const text =
       typeof message === "string" ? message : new TextDecoder().decode(message);
     const frame = parseClientFrame(text);
@@ -675,6 +679,9 @@ export class PriceHub extends DurableObject<Env> {
     }
 
     if (frame.type === "resume") {
+      // The healthy transition broadcasts resume_required. Wait for that fresh
+      // request instead of announcing a successful resume while BiQuote is down.
+      if (!isHealthyFeedStatus(this.feedStatus)) return;
       this.handleResume(socket, state, frame.cursors);
       return;
     }
